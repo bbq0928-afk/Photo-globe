@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { createTiles } from './tiles.js';
 import { createSpace } from './space.js';
-import { Lensflare, LensflareElement } from './lib/Lensflare.js';
 
 const $ = id => document.getElementById(id);
 const D2R = Math.PI / 180, R2D = 180 / Math.PI;
@@ -77,6 +76,7 @@ const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
 // ---------- Maps-style globe gestures: the spot under your finger stays under your finger ----------
 const MIN_ALT = 0.00002, MAX_ALT = 8;
 const controls = { enabled: true, update() {} };
+
 const nav = (() => {
   const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), sph = new THREE.Sphere(new THREE.Vector3(), 1), hitV = new THREE.Vector3();
   const pts = new Map();
@@ -98,26 +98,34 @@ const nav = (() => {
     vel = null; zoomVel = 0;
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size > 2) return;
-    regrip(); lastT = performance.now(); moved = false;
+    regrip(); lastT = performance.now(); moved = false; vAvg = null; dirty = false;
     twoTap = pts.size === 2 ? { t: performance.now() } : null;
   });
+  let dirty = false, vAvg = null;
   canvas.addEventListener('pointermove', e => {
     if (!pts.has(e.pointerId) || !anchor) return;
-    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pts.size > 2) return;
-    const m = mid(), now = performance.now(), dt = Math.max(1, now - lastT) / 1000; lastT = now;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); dirty = true;
+  });
+  function gesture(dt) { // runs once per frame with the latest finger positions
+    if (!dirty || !anchor || pts.size > 2) return; dirty = false;
+    const m = mid(); lastT = performance.now();
     if (pts.size === 2 && lastGap > 0 && m.g > 0) {
       const r = lastGap / m.g;
-      if (Math.abs(r - 1) > 0.002) { const alt = camera.position.length() - 1; setDist(1 + alt * r); zoomVel = Math.log(r) / dt; moved = true; }
-      const da = m.a - lastAng;
-      if (Math.abs(da) > 0.002 && Math.abs(da) < 1) { rot(new THREE.Quaternion().setFromAxisAngle(anchor, da)); moved = true; } // twist
+      if (Math.abs(r - 1) > 1e-4) { const alt = camera.position.length() - 1; setDist(1 + alt * r); zoomVel = zoomVel * 0.6 + 0.4 * Math.log(r) / dt; moved = true; }
+      let da = m.a - lastAng; da = Math.atan2(Math.sin(da), Math.cos(da));
+      if (Math.abs(da) > 1e-4) { rot(new THREE.Quaternion().setFromAxisAngle(anchor, da)); moved = true; } // twist
       lastGap = m.g; lastAng = m.a;
     }
     const q = keep(anchor, m.x, m.y);
     const ang = 2 * Math.acos(Math.min(1, Math.abs(q.w)));
-    if (ang > 1e-6) { moved = true; vel = { axis: new THREE.Vector3(q.x, q.y, q.z).normalize().multiplyScalar(Math.sign(q.w) || 1), w: ang / dt }; }
-    else vel = null;
-  });
+    if (ang > 1e-7) {
+      moved = true;
+      const axis = new THREE.Vector3(q.x, q.y, q.z).normalize().multiplyScalar(Math.sign(q.w) || 1), w = ang / dt;
+      vAvg = vAvg ? { axis: vAvg.axis.multiplyScalar(vAvg.w * 0.5).add(axis.clone().multiplyScalar(w * 0.5)), w: 0 } : { axis: axis.multiplyScalar(w), w: 0 };
+      vAvg.w = vAvg.axis.length(); if (vAvg.w > 0) vAvg.axis.divideScalar(vAvg.w);
+      vel = { axis: vAvg.axis.clone(), w: vAvg.w };
+    }
+  }
   const up = e => {
     if (!pts.has(e.pointerId)) return;
     const wasTwo = pts.size === 2;
@@ -125,7 +133,7 @@ const nav = (() => {
     if (wasTwo && twoTap && !moved && performance.now() - twoTap.t < 300) { // two-finger tap: zoom out
       const d = camera.position.length(); M.animate(d, Math.min(1 + MAX_ALT, 1 + (d - 1) * 2.2), { duration: 0.45, ease: [0.2, 0, 0, 1], onUpdate: setDist });
     }
-    if (pts.size) { regrip(); vel = null; zoomVel = 0; return; } // lifting one finger never jumps
+    if (pts.size) { regrip(); vel = null; vAvg = null; zoomVel = 0; return; } // lifting one finger never jumps
     anchor = null;
     if (performance.now() - lastT > 80) { vel = null; zoomVel = 0; }
     if (vel && vel.w > 25) vel.w = 25;
@@ -139,7 +147,8 @@ const nav = (() => {
   }, { passive: false });
   return {
     frame(dt) { // inertia (glide), like Maps
-      if (anchor || flight) return;
+      if (anchor) { gesture(Math.max(dt, 1 / 120)); return; }
+      if (flight) return;
       if (vel && vel.w > 0.0005) { rot(new THREE.Quaternion().setFromAxisAngle(vel.axis, vel.w * dt)); vel.w *= Math.exp(-dt * 4.5); } else vel = null;
       if (Math.abs(zoomVel) > 0.02) { const alt = camera.position.length() - 1; setDist(1 + alt * Math.exp(zoomVel * dt)); zoomVel *= Math.exp(-dt * 6); } else zoomVel = 0;
     }
@@ -173,7 +182,7 @@ const earthMat = new THREE.ShaderMaterial({
       vec3 tn = texture2D(nrm, vUv).xyz * 2. - 1.;
       vec3 N = normalize(T * tn.x * 0.9 + B * tn.y * 0.9 + N0 * tn.z);
       float d0 = dot(N0, L), d = dot(N, L);
-      float lit = smoothstep(-0.10, 0.12, d0);
+      float lit = smoothstep(-0.06, 0.10, d0);
       vec3 dc = texture2D(day, vUv).rgb, nc = texture2D(night, vUv).rgb;
       float water = texture2D(spec, vUv).r;
       float cs = dot(texture2D(clouds, vUv + vec2(cOff * (1. - clive), 0.) - vec2(L.x, L.y) * 0.0015), cch);
@@ -181,15 +190,14 @@ const earthMat = new THREE.ShaderMaterial({
       vec3 H = normalize(L + V);
       float ndh = max(dot(N0, H), 0.);
       float fres = 0.04 + 0.96 * pow(1. - max(dot(N0, V), 0.), 5.);
-      float specT = (pow(ndh, 1400.) * 1.3 + pow(ndh, 90.) * 0.22 + pow(ndh, 12.) * 0.04) * water * (1. - cs * 0.8) * lit;
-      vec3 sunCol = mix(vec3(1., 0.55, 0.3), vec3(1., 0.97, 0.92), smoothstep(0., 0.35, d0));
+      float specT = (pow(ndh, 1400.) * 1.3 + pow(ndh, 90.) * 0.12 + pow(ndh, 12.) * 0.04) * water * (1. - cs * 0.8) * lit;
+      vec3 sunCol = mix(vec3(1., 0.72, 0.5), vec3(1., 0.98, 0.95), smoothstep(0., 0.18, d0));
       dc = mix(dc, dc * vec3(1.25, 1.05, 0.75) + vec3(0.07, 0.04, 0.), vis.r * 0.6);
       vec3 dayCol = dc * sunCol * (0.02 + 1.15 * max(mix(d0, d, 0.6 * (1. - water)), 0.)) * (1. - cs * 0.45);
       dayCol += sunCol * specT + vec3(0.25, 0.45, 0.8) * fres * water * 0.25 * lit;
       vec3 lights = pow(nc, vec3(1.6)) * vec3(1.7, 1.25, 0.8) * 2.2 * (1. - cs * 0.6);
       vec3 col = mix(lights + dc * 0.012, dayCol, lit);
       col += vec3(1., 0.72, 0.3) * vis.g * (0.55 + 0.45 * lit);
-      col += vec3(1., 0.42, 0.18) * exp(-pow(d0 * 7., 2.)) * 0.10;
       float rim = pow(1. - max(dot(N0, V), 0.), 2.5);
       col = mix(col, vec3(0.35, 0.6, 1.) * (0.08 + 1.1 * smoothstep(-0.25, 0.5, d0)), rim * 0.55);
       gl_FragColor = vec4(col, 1.);
@@ -207,10 +215,10 @@ const cloudMat = new THREE.ShaderMaterial({
   fragmentShader: `uniform sampler2D clouds; uniform float cOff, cfade, clive; uniform vec4 cch; uniform vec3 sun; varying vec2 vUv; varying vec3 vN; varying vec3 vW;
     void main(){ float a = dot(texture2D(clouds, vUv + vec2(cOff * (1. - clive), 0.)), cch);
       float d = dot(vN, normalize(sun)), l = smoothstep(-0.12, 0.25, d);
-      vec3 sc = mix(vec3(1., 0.6, 0.4), vec3(1.), smoothstep(0., 0.35, d));
+      vec3 sc = mix(vec3(1., 0.75, 0.55), vec3(1.), smoothstep(0., 0.18, d));
       vec3 c = sc * (0.03 + 1.05 * max(d, 0.) + 0.08 * l);
       float edge = smoothstep(0., 0.35, dot(vN, normalize(cameraPosition - vW)));
-      gl_FragColor = vec4(c, a * (0.15 + 0.85 * l) * mix(0.6, 1., edge) * 0.95 * cfade);
+      gl_FragColor = vec4(c, a * (0.06 + 0.94 * l) * mix(0.6, 1., edge) * 0.95 * cfade);
       #include <tonemapping_fragment>
       #include <colorspace_fragment>
     }`
@@ -224,8 +232,8 @@ scene.add(new THREE.Mesh(new THREE.SphereGeometry(1.04, 128, 64), new THREE.Shad
     void main(){ vec3 dir = normalize(vW - cameraPosition); float t = -dot(cameraPosition, dir);
       vec3 P = cameraPosition + dir * t; float h = length(P);
       float g = exp(-max(h - 1., 0.) / 0.011) * smoothstep(1.04, 1.02, h);
-      float d = dot(normalize(P), normalize(sun)), l = smoothstep(-0.25, 0.3, d);
-      vec3 c = mix(vec3(1., 0.42, 0.18), vec3(0.32, 0.6, 1.), smoothstep(-0.05, 0.3, d));
+      float d = dot(normalize(P), normalize(sun)), l = smoothstep(-0.12, 0.25, d);
+      vec3 c = mix(vec3(1., 0.55, 0.3), vec3(0.32, 0.6, 1.), smoothstep(-0.08, 0.12, d));
       gl_FragColor = vec4(c * g * 1.4 * l, 1.); }`
 })));
 
@@ -242,29 +250,23 @@ function glowTex(inner, outer) {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 const spr = (map, s) => { const o = new THREE.Sprite(new THREE.SpriteMaterial({ map, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false })); o.scale.setScalar(s); scene.add(o); return o; };
-const sun = spr(glowTex('#ffffff', 'rgba(255,240,210,.35)'), 34);
-const glare = spr(glowTex('rgba(255,248,230,.55)', 'rgba(255,200,140,.08)'), 220);
-function rayTex() { // starburst streaks
-  const c = document.createElement('canvas'); c.width = c.height = 512; const x = c.getContext('2d');
-  x.translate(256, 256); x.globalCompositeOperation = 'lighter';
-  for (let i = 0; i < 16; i++) {
-    x.rotate(Math.PI / 8); const len = i % 2 ? 150 : 250, g = x.createLinearGradient(0, 0, len, 0);
-    g.addColorStop(0, 'rgba(255,245,225,.55)'); g.addColorStop(1, 'rgba(255,220,170,0)');
-    x.fillStyle = g; x.beginPath(); x.moveTo(0, -2.2); x.lineTo(len, 0); x.lineTo(0, 2.2); x.fill();
+function sunTex() { // radial profile of a bright star through a good lens: tiny core, smooth veiling glare
+  const N = 512, c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d'), img = x.createImageData(N, N);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const r = Math.hypot(i - N / 2 + 0.5, j - N / 2 + 0.5) / (N / 2);
+    const core = r < 0.035 ? 1 : Math.exp(-(((r - 0.035) / 0.012) ** 2));
+    const v = Math.min(1, core + 0.55 * Math.exp(-r / 0.05) + 0.22 * Math.exp(-r / 0.16) + 0.06 * Math.exp(-r / 0.45)) * Math.max(0, 1 - r ** 4);
+    const k = (j * N + i) * 4;
+    img.data[k] = 255; img.data[k + 1] = 255 * (0.97 - 0.07 * (1 - core) * Math.min(1, r * 4)); img.data[k + 2] = 255 * (0.92 - 0.2 * (1 - core) * Math.min(1, r * 4)); img.data[k + 3] = 255 * v;
   }
+  x.putImageData(img, 0, 0);
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
-const burst = spr(rayTex(), 120);
-function ringTex(r, w, a, hue) {
-  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
-  const g = x.createRadialGradient(128, 128, Math.max(0, r - w), 128, 128, r + w);
-  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(.5, `hsla(${hue},90%,70%,${a})`); g.addColorStop(1, 'rgba(0,0,0,0)');
-  x.fillStyle = g; x.fillRect(0, 0, 256, 256); return new THREE.CanvasTexture(c);
-}
-const flare = new Lensflare();
-flare.addElement(new LensflareElement(ringTex(20, 20, .9, 45), 160, 0, new THREE.Color(1, .95, .85)));
-[[.25, 60, 200], [.4, 30, 120], [.55, 90, 30], [.7, 50, 280], [.9, 140, 190], [1.1, 40, 50]].forEach(([d, sz, h]) => flare.addElement(new LensflareElement(ringTex(60, 34, .18, h), sz, d)));
-scene.add(flare);
+const sun = spr(sunTex(), 70);
+const glare = spr(glowTex('rgba(255,236,205,.22)', 'rgba(255,190,130,.05)'), 110); // soft scatter near the limb
+glare.material.opacity = 0;
+
 const light = new THREE.DirectionalLight(0xffffff, 3.2); scene.add(light);
 scene.add(new THREE.AmbientLight(0x223344, 0.04));
 const moon = new THREE.Mesh(new THREE.SphereGeometry(0.273, 64, 32), new THREE.MeshLambertMaterial({ color: 0xbbbbbb }));
@@ -273,6 +275,7 @@ const mkLabel = t => { const e = document.createElement('div'); e.className = 'l
 const planets = Object.keys(EL).filter(k => k !== 'E').map(k => ({ k, s: spr(glowTex('#ffffff', 'rgba(255,230,200,.25)'), 4), el: mkLabel(k) }));
 const moonLbl = mkLabel('달'), sunLbl = mkLabel('태양');
 
+if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat });
 const tiles = createTiles({ scene, camera, renderer, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
 
 // ---------- time ----------
@@ -286,7 +289,7 @@ const slerpV = (a, b, k) => { qa.setFromUnitVectors(a, b); qb.identity().slerp(q
 let skyFrom = null, skyK = 1;
 function applySky(st) {
   sunDir.copy(st.sun);
-  sun.position.copy(st.sun).multiplyScalar(300); glare.position.copy(sun.position); burst.position.copy(sun.position); flare.position.copy(sun.position);
+  sun.position.copy(st.sun).multiplyScalar(300); glare.position.copy(sun.position);
   light.position.copy(st.sun).multiplyScalar(10);
   moon.position.copy(st.moon).multiplyScalar(60.3);
   planets.forEach((p, i) => p.s.position.copy(st.pl[i]).multiplyScalar(350));
@@ -759,12 +762,17 @@ function updatePins() {
     tmpV.copy(v).project(camera);
     vis.push({ p, x: (tmpV.x + 1) / 2 * W, y: (1 - tmpV.y) / 2 * H });
   }
-  vis.sort((a, b) => (b.p === current) - (a.p === current) || b.p.utc - a.p.utc);
-  clusters = [];
+  const alt = Math.max(1e-5, cam.length() - 1), upp = 2 * alt * Math.tan(camera.fov * D2R / 2) / H;
+  const cell = 2 ** Math.ceil(Math.log2(Math.max(1e-6, gap * upp * R2D))); // degrees; only changes at zoom steps
+  const groups = new Map();
   for (const o of vis) {
-    const c = clusters.find(c => Math.abs(c.x - o.x) < gap && Math.abs(c.y - o.y) < gap);
-    if (c) { c.items.push(o.p); } else clusters.push({ x: o.x, y: o.y, rep: o.p, items: [o.p] });
+    const k = Math.floor(o.p.lat / cell) + ':' + Math.floor(o.p.lon / cell);
+    let g = groups.get(k); if (!g) groups.set(k, g = { x: 0, y: 0, items: [], rep: null });
+    g.x += o.x; g.y += o.y; g.items.push(o.p);
+    if (!g.rep || o.p === current || (g.rep !== current && o.p.utc > g.rep.utc)) g.rep = o.p;
   }
+  clusters = [...groups.values()].map(g => ({ x: g.x / g.items.length, y: g.y / g.items.length, rep: g.rep, items: g.items }));
+  clusters.sort((a, b) => a.y - b.y);
   clusters.forEach((c, i) => {
     let m = pinPool[i];
     if (!m) { m = new THREE.Mesh(pinGeo, new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, toneMapped: false, side: THREE.DoubleSide })); pinPool.push(m); ui.add(m); }
@@ -914,14 +922,12 @@ function frame(now) {
   const lvl = tiles.update(now, innerHeight);
   $('attr').style.display = lvl ? '' : 'none';
   nav.frame(dt);
-  { // sunrise-over-the-limb burst
+  { // warm forward scatter when the sun sits on the earth's limb (sunrise seen from orbit)
     const toSun = sun.position.clone().sub(camera.position).normalize(), toC = camera.position.clone().negate().normalize();
     const a = Math.acos(Math.min(1, toSun.dot(toC))), er = Math.asin(Math.min(1, 1 / camera.position.length()));
-    const g = a < er ? 0 : 0.35 + 1.4 * Math.exp(-(((a - er) / 0.06) ** 2));
-    burst.material.opacity = g; burst.scale.setScalar(110 + 140 * Math.exp(-(((a - er) / 0.06) ** 2)));
-    burst.material.rotation += dt * 0.02;
-    const fwd = camera.getWorldDirection(new THREE.Vector3());
-    flare.visible = toSun.dot(fwd) > Math.cos((camera.fov * camera.aspect > camera.fov ? camera.fov * camera.aspect : camera.fov) * D2R * 0.6) && a > er;
+    const near = Math.exp(-(((a - er) / 0.08) ** 2));
+    glare.material.opacity = a < er - 0.01 ? 0 : 0.9 * near;
+    sun.material.opacity = THREE.MathUtils.smoothstep(a - er, -0.004, 0.004);
   }
   space?.frame(dt, now, placeLabel, !photoTime);
   cloudOff.value = (cloudOff.value + dt * 0.00012) % 1;

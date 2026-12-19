@@ -30,13 +30,12 @@ export function createTiles({ scene, camera, renderer, uniforms }) {
       void main(){
         if (dot(normalize(vW), cameraPosition) < 1.0) discard; // beyond the horizon
         vec3 N = normalize(vN), L = normalize(sun);
-        float d = dot(N, L), lit = smoothstep(-0.10, 0.12, d);
+        float d = dot(N, L), lit = smoothstep(-0.06, 0.10, d);
         vec3 dc = texture2D(map, vUv).rgb;
-        vec3 sunCol = mix(vec3(1., 0.55, 0.3), vec3(1., 0.97, 0.92), smoothstep(0., 0.35, d));
+        vec3 sunCol = mix(vec3(1., 0.72, 0.5), vec3(1., 0.98, 0.95), smoothstep(0., 0.18, d));
         vec3 dayCol = dc * sunCol * (0.06 + 1.1 * max(d, 0.));
         vec3 lights = pow(texture2D(night, vG).rgb, vec3(1.6)) * vec3(1.7, 1.25, 0.8) * 2.2;
         vec3 col = mix(lights + dc * 0.02, dayCol, lit);
-        col += vec3(1., 0.42, 0.18) * exp(-pow(d * 7., 2.)) * 0.10;
         gl_FragColor = vec4(col, fade);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
