@@ -22,7 +22,13 @@ body.cssglass .glass{background:rgba(28,32,40,.42);-webkit-backdrop-filter:blur(
 #top span{font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #nowBtn{flex:none;height:32px;padding:0 12px;border-radius:999px;background:var(--acc);color:#1d1406;font-size:14px;font-weight:600;display:none}
 #nowBtn.on{display:block}
-#toast{top:calc(env(safe-area-inset-top) + 70px);left:12px;right:12px;margin:auto;max-width:520px;padding:12px 16px;font-size:14px;line-height:1.45;display:none;border-radius:22px}
+#compass{top:calc(env(safe-area-inset-top) + 64px);right:12px;width:44px;height:44px;border-radius:50%;display:none;place-items:center}
+#compass.on{display:grid}
+#compass svg{width:26px;height:26px;transition:none}
+button,.ib,label.wide{transition:transform .18s cubic-bezier(.2,.8,.2,1),background-color .2s}
+button:active,.ib:active,label.wide:active{transform:scale(.94)}
+#compass:active{transform:scale(.9)}
+#toast{top:calc(env(safe-area-inset-top) + 64px);left:12px;right:64px;margin:auto;max-width:520px;padding:12px 16px;font-size:14px;line-height:1.45;display:none;border-radius:22px}
 #toast.on{display:block}
 #toast b{color:var(--acc);font-weight:600}
 #sheet{left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 10px);margin:auto;max-width:560px;height:min(72vh,640px);border-radius:32px;display:flex;flex-direction:column;will-change:transform}
@@ -65,13 +71,13 @@ label.wide{position:relative;cursor:pointer}
 #card .nav{display:flex;gap:2px}
 #card .nav button{width:40px;height:44px;display:grid;place-items:center;border-radius:12px}
 #labels .lbl{position:fixed;left:0;top:0;font-size:12px;color:rgba(230,236,245,.85);pointer-events:none;white-space:nowrap;text-shadow:0 0 4px #000}
-#attr{position:fixed;right:10px;top:calc(env(safe-area-inset-top) + 66px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
+#attr{position:fixed;left:16px;top:calc(env(safe-area-inset-top) + 64px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
 #load{position:fixed;inset:0;display:grid;place-items:center;color:var(--dim);font-size:14px;pointer-events:none;transition:opacity .6s}
 #viewer{position:fixed;inset:0;background:#000;display:none;z-index:10;touch-action:none;overflow:hidden}
 #viewer.on{display:block}
 #strip{position:absolute;inset:0;display:flex;will-change:transform}
 #strip figure{flex:none;width:100vw;height:100%;margin:0;display:grid;place-items:center}
-#strip img{max-width:100%;max-height:100%;object-fit:contain;pointer-events:none;-webkit-user-drag:none}
+#strip img{max-width:100%;max-height:100%;object-fit:contain;pointer-events:none;-webkit-user-drag:none;transform-origin:50% 50%;will-change:transform}
 .vg{position:absolute;background:rgba(40,44,52,.45);-webkit-backdrop-filter:blur(20px) saturate(1.8);backdrop-filter:blur(20px) saturate(1.8);box-shadow:inset 0 1px 0 rgba(255,255,255,.3),inset 0 0 0 .5px rgba(255,255,255,.2)}
 #vclose{top:calc(env(safe-area-inset-top) + 10px);left:12px;width:44px;height:44px;border-radius:50%;display:grid;place-items:center}
 #vinfo{left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom) + 12px);margin:auto;max-width:520px;border-radius:24px;padding:10px 10px 10px 18px;display:flex;align-items:center;gap:10px}
@@ -79,7 +85,7 @@ label.wide{position:relative;cursor:pointer}
 #vinfo strong{font-size:15px;font-weight:600}
 #vinfo span{font-size:13px;color:var(--dim)}
 #vgo{height:40px;padding:0 14px;border-radius:999px;background:rgba(255,255,255,.16);font-size:14px;white-space:nowrap}
-@media(prefers-reduced-motion:reduce){#attr{position:fixed;right:10px;top:calc(env(safe-area-inset-top) + 66px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
+@media(prefers-reduced-motion:reduce){#attr{position:fixed;left:16px;top:calc(env(safe-area-inset-top) + 64px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
 #load{transition:none}}
 </style>
 <script type="importmap">{"imports":{"three":"./lib/three.module.min.js"}}</script>
@@ -92,6 +98,7 @@ label.wide{position:relative;cursor:pointer}
 
 <div id="top" class="glass"><div><strong id="clockT">지금</strong><span id="clockS">실제 태양 위치 기준 낮과 밤</span></div><button id="nowBtn">지금</button></div>
 <div id="toast" class="glass" role="status"></div>
+<button id="compass" class="glass" aria-label="북쪽이 위로 오게 돌리기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l3.2 9H8.8z" fill="#ff5a4f"/><path d="M12 21l-3.2-9h6.4z" fill="rgba(255,255,255,.85)"/></svg></button>
 
 <div id="card" class="glass">
   <button id="copen" aria-label="사진 크게 보기"><img id="cimg" alt=""><span class="t"><strong id="ctitle"></strong><span id="csub"></span></span></button>

@@ -80,83 +80,149 @@ const controls = { enabled: true, update() {} };
 const nav = (() => {
   const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), sph = new THREE.Sphere(new THREE.Vector3(), 1), hitV = new THREE.Vector3();
   const pts = new Map();
-  let anchor = null, lastGap = 0, lastAng = 0, vel = null, zoomVel = 0, lastT = 0, moved = false, twoTap = null;
+  const LO = Math.log(MIN_ALT), HI = Math.log(MAX_ALT);
+  let anchor = null, lastGap = 0, lastAng = 0, vel = null, vAvg = null, zoomVel = 0, lastT = 0, moved = false, dirty = false;
+  let rawLog = null;            // unclamped log-altitude while a gesture stretches past the limits
+  let twoTap = null, tapTimer = 0, lastTap = null, dragZoom = null, down = null, anim = null;
   function hit(x, y) { // point on the unit sphere under a screen point (closest silhouette point if off-globe)
     ndc.set(x / innerWidth * 2 - 1, -y / innerHeight * 2 + 1); ray.setFromCamera(ndc, camera);
     if (ray.ray.intersectSphere(sph, hitV)) return hitV.clone().normalize();
     const t = -ray.ray.origin.dot(ray.ray.direction);
     return ray.ray.origin.clone().addScaledVector(ray.ray.direction, t).normalize();
   }
+  const onGlobe = (x, y) => { ndc.set(x / innerWidth * 2 - 1, -y / innerHeight * 2 + 1); ray.setFromCamera(ndc, camera); return !!ray.ray.intersectSphere(sph, hitV); };
   const rot = q => { camera.position.applyQuaternion(q); camera.quaternion.premultiply(q); };
   const keep = (P, x, y) => { const now = hit(x, y); const q = new THREE.Quaternion().setFromUnitVectors(now, P); rot(q); return q; };
-  const setDist = d => camera.position.setLength(Math.max(1 + MIN_ALT, Math.min(1 + MAX_ALT, d)));
+  const alt = () => camera.position.length() - 1;
+  // rubber band: past a limit the globe follows the fingers at a quarter of the speed, then springs back
+  const band = L => L < LO ? LO - (LO - L) * 0.25 / (1 + (LO - L) * 0.5) : L > HI ? HI + (L - HI) * 0.25 / (1 + (L - HI) * 0.5) : L;
+  const setLog = L => { rawLog = L; camera.position.setLength(1 + Math.exp(band(L))); };
+  const setAltHard = a => { rawLog = null; camera.position.setLength(1 + Math.max(MIN_ALT, Math.min(MAX_ALT, a))); };
   const mid = () => { const v = [...pts.values()]; return v.length === 2 ? { x: (v[0].x + v[1].x) / 2, y: (v[0].y + v[1].y) / 2, g: Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y), a: Math.atan2(v[1].y - v[0].y, v[1].x - v[0].x) } : { ...v[0], g: 0, a: 0 }; };
   function regrip() { const m = mid(); anchor = hit(m.x, m.y); lastGap = m.g; lastAng = m.a; }
+  function stopAll() { vel = null; vAvg = null; zoomVel = 0; anim?.stop(); anim = null; if (flight) flight = null; }
+  // zoom by a factor while the point under (x, y) stays put
+  function zoomAt(x, y, factor, dur = 0.42) {
+    const P = hit(x, y), a0 = Math.log(alt()), a1 = Math.max(LO, Math.min(HI, a0 + Math.log(factor)));
+    anim?.stop();
+    anim = M.animate(0, 1, { duration: dur, ease: [0.2, 0.8, 0.2, 1], onUpdate: k => { setLog(a0 + (a1 - a0) * k); keep(P, x, y); }, onComplete: () => { anim = null; rawLog = null; } });
+  }
+  function settle() { // spring back inside the limits after a stretch
+    if (rawLog == null) return;
+    const from = band(rawLog), to = Math.max(LO, Math.min(HI, from)); rawLog = null;
+    if (Math.abs(to - from) < 1e-4) return;
+    anim = M.animate(from, to, { type: 'spring', stiffness: 260, damping: 30, onUpdate: L => camera.position.setLength(1 + Math.exp(L)), onComplete: () => { anim = null; } });
+  }
   canvas.addEventListener('pointerdown', e => {
-    canvas.setPointerCapture?.(e.pointerId);
-    if (flight) flight = null;
-    vel = null; zoomVel = 0;
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    stopAll();
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size > 2) return;
-    regrip(); lastT = performance.now(); moved = false; vAvg = null; dirty = false;
+    rawLog = Math.log(alt());
+    regrip(); lastT = performance.now(); moved = false; dirty = false;
     twoTap = pts.size === 2 ? { t: performance.now() } : null;
+    if (pts.size === 1) {
+      down = { x: e.clientX, y: e.clientY, t: performance.now() };
+      // second touch of a double tap that keeps holding: drag up/down to zoom (one-handed, like Maps)
+      if (lastTap && performance.now() - lastTap.t < 350 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+        clearTimeout(tapTimer); dragZoom = { x: lastTap.x, y: lastTap.y, y0: e.clientY, L0: Math.log(alt()), P: hit(lastTap.x, lastTap.y), used: false };
+      } else dragZoom = null;
+    } else { down = null; dragZoom = null; }
   });
-  let dirty = false, vAvg = null;
   canvas.addEventListener('pointermove', e => {
-    if (!pts.has(e.pointerId) || !anchor) return;
+    if (!pts.has(e.pointerId)) return;
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); dirty = true;
   });
   function gesture(dt) { // runs once per frame with the latest finger positions
-    if (!dirty || !anchor || pts.size > 2) return; dirty = false;
+    if (!dirty || pts.size > 2) return; dirty = false;
     const m = mid(); lastT = performance.now();
+    if (dragZoom) {
+      const dy = m.y - dragZoom.y0;
+      if (Math.abs(dy) > 4) dragZoom.used = moved = true;
+      if (dragZoom.used) { setLog(dragZoom.L0 - dy / 110); keep(dragZoom.P, dragZoom.x, dragZoom.y); }
+      return;
+    }
+    if (!anchor) return;
     if (pts.size === 2 && lastGap > 0 && m.g > 0) {
       const r = lastGap / m.g;
-      if (Math.abs(r - 1) > 1e-4) { const alt = camera.position.length() - 1; setDist(1 + alt * r); zoomVel = zoomVel * 0.6 + 0.4 * Math.log(r) / dt; moved = true; }
+      if (Math.abs(r - 1) > 1e-4) { setLog((rawLog ?? Math.log(alt())) + Math.log(r)); zoomVel = zoomVel * 0.6 + 0.4 * Math.log(r) / dt; moved = true; }
       let da = m.a - lastAng; da = Math.atan2(Math.sin(da), Math.cos(da));
       if (Math.abs(da) > 1e-4) { rot(new THREE.Quaternion().setFromAxisAngle(anchor, da)); moved = true; } // twist
       lastGap = m.g; lastAng = m.a;
     }
+    if (down && Math.hypot(m.x - down.x, m.y - down.y) > 6) moved = true;
     const q = keep(anchor, m.x, m.y);
     const ang = 2 * Math.acos(Math.min(1, Math.abs(q.w)));
     if (ang > 1e-7) {
-      moved = true;
       const axis = new THREE.Vector3(q.x, q.y, q.z).normalize().multiplyScalar(Math.sign(q.w) || 1), w = ang / dt;
-      vAvg = vAvg ? { axis: vAvg.axis.multiplyScalar(vAvg.w * 0.5).add(axis.clone().multiplyScalar(w * 0.5)), w: 0 } : { axis: axis.multiplyScalar(w), w: 0 };
-      vAvg.w = vAvg.axis.length(); if (vAvg.w > 0) vAvg.axis.divideScalar(vAvg.w);
-      vel = { axis: vAvg.axis.clone(), w: vAvg.w };
+      vAvg = vAvg ? vAvg.multiplyScalar(0.5).add(axis.multiplyScalar(w * 0.5)) : axis.multiplyScalar(w);
+      vel = { axis: vAvg.clone().normalize(), w: vAvg.length() };
     }
   }
   const up = e => {
     if (!pts.has(e.pointerId)) return;
-    const wasTwo = pts.size === 2;
+    const wasTwo = pts.size === 2, p0 = pts.get(e.pointerId);
     pts.delete(e.pointerId);
-    if (wasTwo && twoTap && !moved && performance.now() - twoTap.t < 300) { // two-finger tap: zoom out
-      const d = camera.position.length(); M.animate(d, Math.min(1 + MAX_ALT, 1 + (d - 1) * 2.2), { duration: 0.45, ease: [0.2, 0, 0, 1], onUpdate: setDist });
+    if (wasTwo && twoTap && !moved && performance.now() - twoTap.t < 300) { // two-finger tap: zoom out around the fingers
+      const o = [...pts.values()][0] || p0; zoomAt((o.x + p0.x) / 2, (o.y + p0.y) / 2, 2.6); haptic();
     }
-    if (pts.size) { regrip(); vel = null; vAvg = null; zoomVel = 0; return; } // lifting one finger never jumps
+    if (pts.size) { regrip(); vel = null; vAvg = null; zoomVel = 0; down = null; return; } // lifting one finger never jumps
     anchor = null;
+    if (dragZoom) { const used = dragZoom.used; dragZoom = null; lastTap = null; if (!used) { zoomAt(e.clientX, e.clientY, 0.4); haptic(); } settle(); return; }
     if (performance.now() - lastT > 80) { vel = null; zoomVel = 0; }
     if (vel && vel.w > 25) vel.w = 25;
     if (!wasTwo) zoomVel = 0;
+    if (rawLog != null && (rawLog < LO || rawLog > HI)) { zoomVel = 0; settle(); } else rawLog = null;
+    // taps
+    if (down && !moved && performance.now() - down.t < 450 && !wasTwo) {
+      const x = e.clientX, y = e.clientY;
+      if (api.onPinTap?.(x, y)) { lastTap = null; return; }
+      if (lastTap && performance.now() - lastTap.t < 350 && Math.hypot(x - lastTap.x, y - lastTap.y) < 40) { clearTimeout(tapTimer); lastTap = null; zoomAt(x, y, 0.4); haptic(); return; }
+      lastTap = { x, y, t: performance.now() };
+      clearTimeout(tapTimer); tapTimer = setTimeout(() => { lastTap = null; api.onTap?.(x, y, onGlobe(x, y)); }, 350);
+    }
+    down = null;
   };
   canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
   canvas.addEventListener('wheel', e => {
-    e.preventDefault(); vel = null; if (flight) flight = null;
-    const P = hit(e.clientX, e.clientY), alt = camera.position.length() - 1;
-    setDist(1 + alt * Math.exp(e.deltaY * 0.0015)); keep(P, e.clientX, e.clientY);
+    e.preventDefault(); stopAll();
+    const P = hit(e.clientX, e.clientY);
+    setAltHard(alt() * Math.exp(e.deltaY * 0.0015)); keep(P, e.clientX, e.clientY);
   }, { passive: false });
-  return {
+  // heading: angle between screen-up and north at the view centre
+  function heading() {
+    const f = camera.getWorldDirection(new THREE.Vector3()), upv = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+    const north = new THREE.Vector3(0, 1, 0).projectOnPlane(f); if (north.lengthSq() < 1e-6) return 0; north.normalize();
+    return Math.atan2(new THREE.Vector3().crossVectors(upv, north).dot(f), upv.dot(north));
+  }
+  function northUp() {
+    stopAll(); const h0 = heading(), f = camera.getWorldDirection(new THREE.Vector3()).negate();
+    let prev = 0;
+    anim = M.animate(0, 1, { duration: 0.5, ease: [0.2, 0.8, 0.2, 1], onUpdate: k => { const a = -h0 * k; rot(new THREE.Quaternion().setFromAxisAngle(f, a - prev)); prev = a; }, onComplete: () => { anim = null; } });
+  }
+  const api = {
+    heading, northUp, zoomAt,
     frame(dt) { // inertia (glide), like Maps
-      if (anchor) { gesture(Math.max(dt, 1 / 120)); return; }
-      if (flight) return;
+      if (pts.size) { gesture(Math.max(dt, 1 / 120)); return; }
+      if (flight || anim) return;
       if (vel && vel.w > 0.0005) { rot(new THREE.Quaternion().setFromAxisAngle(vel.axis, vel.w * dt)); vel.w *= Math.exp(-dt * 4.5); } else vel = null;
-      if (Math.abs(zoomVel) > 0.02) { const alt = camera.position.length() - 1; setDist(1 + alt * Math.exp(zoomVel * dt)); zoomVel *= Math.exp(-dt * 6); } else zoomVel = 0;
+      if (Math.abs(zoomVel) > 0.02) { setAltHard(alt() * Math.exp(zoomVel * dt)); zoomVel *= Math.exp(-dt * 6); } else zoomVel = 0;
     }
   };
+  return api;
+})();
+// light haptic tick on iPhone (Safari 18 fires one when a switch control toggles); silent elsewhere
+const haptic = (() => {
+  const l = document.createElement('label'), i = document.createElement('input');
+  i.type = 'checkbox'; i.setAttribute('switch', ''); l.appendChild(i);
+  l.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9px;top:-9px';
+  document.body.appendChild(l);
+  return () => { try { l.click(); } catch (e) {} };
 })();
 
 { const n0 = days(Date.now()), s0 = sunPos(n0); camera.position.copy(ll2v(Math.max(-35, Math.min(35, s0.lat + 15)), s0.lon - 55, innerWidth < innerHeight ? 4.8 : 3.4)); camera.lookAt(0, 0, 0); }
 
+THREE.DefaultLoadingManager.onProgress = (u, a, b) => { const el = $('load'); if (el && el.style.opacity !== '0') el.textContent = `지구를 불러오는 중 ${Math.round(a / b * 100)}%`; };
 const loader = new THREE.TextureLoader();
 const aniso = renderer.capabilities.getMaxAnisotropy();
 const tex = (url, srgb = true) => new Promise(res => loader.load(url, t => {
@@ -413,7 +479,9 @@ $('file').addEventListener('change', async e => {
   if (!files.length) return;
   toast(`사진 ${files.length}장에서 위치를 읽는 중…`);
   const ok = [], miss = [];
+  let idx = 0;
   for (const f of files) {
+    idx++; if (files.length > 3 && idx % 2 === 0) toast(`사진 읽는 중 ${idx}/${files.length}`);
     let d = null;
     try { d = await exifr.parse(f, { tiff: true, exif: true, gps: true, reviveValues: false, pick: ['GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef', 'GPSDateStamp', 'GPSTimeStamp', 'DateTimeOriginal', 'OffsetTimeOriginal', 'OffsetTime'] }); } catch (err) {}
     let lat = NaN, lon = NaN;
@@ -539,29 +607,45 @@ $('toast').addEventListener('click', () => $('toast').classList.remove('on'));
 const sheet = $('sheet');
 let sheetY = 0, sheetAnim = null, detent = 0;
 const sheetRange = () => sheet.offsetHeight - 84; // collapsed shows grab + row
-const setY = y => { sheetY = y; sheet.style.transform = `translateY(${y}px)`; $('more').style.opacity = Math.max(0, Math.min(1, 1 - y / Math.max(1, sheetRange()) * 1.6)); placeCard(); };
+const detentY = d => d === 0 ? sheetRange() : d === 1 ? Math.max(0, sheetRange() - Math.round(innerHeight * 0.36)) : 0; // collapsed, medium, full
+const setY = y => { sheetY = y; sheet.style.transform = `translateY(${y}px)`; $('more').style.opacity = Math.max(0, Math.min(1, (sheetRange() - y) / 90)); placeCard(); };
 function setSheet(d, v = 0) {
   detent = d; sheetAnim?.stop();
-  sheetAnim = spring(sheetY, d ? 0 : sheetRange(), setY, { velocity: v });
+  sheetAnim = spring(sheetY, detentY(d), setY, { velocity: v });
 }
 {
   let start = null;
-  const down = e => { if (e.target.closest('button,label')) return; start = { y: e.clientY, s: sheetY, t: performance.now(), last: e.clientY, lt: performance.now(), v: 0 }; sheetAnim?.stop(); e.currentTarget.setPointerCapture(e.pointerId); };
-  const move = e => {
-    if (!start) return;
-    const now = performance.now(); start.v = (e.clientY - start.last) / Math.max(1, now - start.lt) * 1000; start.last = e.clientY; start.lt = now;
-    let y = start.s + e.clientY - start.y; const R = sheetRange();
-    if (y < 0) y = -Math.sqrt(-y) * 2; if (y > R) y = R + Math.sqrt(y - R) * 2; // rubber band
-    setY(y);
+  const R = () => sheetRange();
+  const rubber = y => y < 0 ? -Math.sqrt(-y) * 2 : y > R() ? R() + Math.sqrt(y - R()) * 2 : y;
+  const begin = (y0) => { start = { y: y0, s: sheetY, last: y0, lt: performance.now(), v: 0, moved: false }; sheetAnim?.stop(); };
+  const drag = y => {
+    const now = performance.now(); start.v = start.v * 0.4 + 0.6 * (y - start.last) / Math.max(1, now - start.lt) * 1000; start.last = y; start.lt = now;
+    if (Math.abs(y - start.y) > 6) start.moved = true;
+    setY(rubber(start.s + y - start.y));
   };
-  const up = e => {
-    if (!start) return;
-    const moved = Math.abs(e.clientY - start.y) > 6, v = start.v; start = null;
-    if (!moved) { setSheet(detent ? 0 : 1); return; }
-    const proj = sheetY + v * 0.2;
-    setSheet(proj < sheetRange() / 2 ? 1 : 0, v);
+  const end = () => {
+    const st = start; start = null; if (!st) return;
+    if (!st.moved) { setSheet(detent === 0 ? 1 : 0); haptic(); return; }
+    const proj = sheetY + st.v * 0.18;
+    let best = 0, bd = 1e9; for (const d of [0, 1, 2]) { const dd = Math.abs(detentY(d) - proj); if (dd < bd) { bd = dd; best = d; } }
+    if (best !== detent) haptic();
+    setSheet(best, st.v);
   };
-  for (const el of [$('grab'), $('row')]) { el.addEventListener('pointerdown', down); el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up); }
+  for (const el of [$('grab'), $('row')]) {
+    el.addEventListener('pointerdown', e => { if (e.target.closest('button,label')) return; begin(e.clientY); el.setPointerCapture(e.pointerId); });
+    el.addEventListener('pointermove', e => start && drag(e.clientY));
+    el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+  }
+  // inside the list: pull down at the top (or push up before full height) moves the sheet, like Maps
+  const more = $('more'); let ty = null, owning = false;
+  more.addEventListener('touchstart', e => { ty = e.touches[0].clientY; owning = false; }, { passive: true });
+  more.addEventListener('touchmove', e => {
+    if (ty == null) return; const y = e.touches[0].clientY, dy = y - ty;
+    if (!owning && Math.abs(dy) > 4 && ((more.scrollTop <= 0 && dy > 0) || (detent !== 2 && dy < 0))) { owning = true; begin(y); }
+    if (owning) { e.preventDefault(); drag(y); }
+  }, { passive: false });
+  more.addEventListener('touchend', () => { if (owning) end(); ty = null; owning = false; });
+  addEventListener('resize', () => setY(detentY(detent)));
 }
 
 // ---------- photo card ----------
@@ -667,7 +751,7 @@ function stopPlay(finished) {
   $('play').innerHTML = icon('play'); $('play').setAttribute('aria-label', '날짜순 재생');
   if (finished) toast('여행 경로를 끝까지 봤어요. 카드를 닫으면 지금 시각으로 돌아가요.', 4000);
 }
-$('play').onclick = () => (playing ? stopPlay() : startPlay());
+$('play').onclick = () => { haptic(); playing ? stopPlay() : startPlay(); };
 $('replay').onclick = startPlay;
 $('clear').onclick = () => {
   if (!photos.some(p => !p.sample)) { toast('지울 내 사진이 없어요. 지금은 샘플 핀만 있어요.', 3000); return; }
@@ -676,14 +760,19 @@ $('clear').onclick = () => {
   toast('내 사진을 모두 지우고 샘플 핀으로 돌아왔어요.', 3000);
 };
 
-// ---------- viewer with swipe (Photos-app style) ----------
+// ---------- viewer: swipe between, pull down to close, pinch / double-tap to zoom (Photos style) ----------
 let vi = -1, vx = 0, vAnim = null;
 const strip = $('strip');
+let zs = 1, zx = 0, zy = 0; // zoom of the current photo
+const curImg = () => strip.children[1]?.firstElementChild;
+const applyZoom = () => { const im = curImg(); if (im) im.style.transform = `translate(${zx}px,${zy}px) scale(${zs})`; };
+function clampPan(s, x, y) { const im = curImg(); if (!im) return [x, y]; const w = im.offsetWidth * s, h = im.offsetHeight * s; const mx = Math.max(0, (w - innerWidth) / 2), my = Math.max(0, (h - innerHeight) / 2); return [Math.max(-mx, Math.min(mx, x)), Math.max(-my, Math.min(my, y))]; }
+function zoomTo(s, x, y) { const from = [zs, zx, zy]; [x, y] = clampPan(s, x, y); vAnim?.stop(); vAnim = M.animate(0, 1, { type: 'spring', stiffness: 380, damping: 34, onUpdate: k => { zs = from[0] + (s - from[0]) * k; zx = from[1] + (x - from[1]) * k; zy = from[2] + (y - from[2]) * k; applyZoom(); } }); }
 function renderStrip() {
   strip.innerHTML = [-1, 0, 1].map(d => { const p = photos[(vi + d + photos.length) % photos.length]; return `<figure><img src="${p.url || p.thumb}" alt=""></figure>`; }).join('');
-  setVX(0);
+  zs = 1; zx = zy = 0; setVX(0);
   const p = photos[vi], l = photoLine(p);
-  $('vtitle').textContent = l.title; $('vsub').textContent = `${l.sub} · ${vi + 1}/${photos.length}`;
+  $('vtitle').textContent = l.title; $('vsub').textContent = `${l.sub} · ${vi + 1}/${photos.length}${p.url ? '' : ' · 저장된 작은 사진'}`;
 }
 const setVX = (x, y = 0, s = 1) => { vx = x; strip.style.transform = `translate(${x - innerWidth}px,${y}px) scale(${s})`; };
 function openViewer(i) {
@@ -692,21 +781,42 @@ function openViewer(i) {
 }
 function closeViewer() { spring(1, 0, v => { $('viewer').style.opacity = v; if (v <= 0.02) $('viewer').classList.remove('on'); }, { stiffness: 420, damping: 40 }); }
 {
-  let s = null;
-  const v = $('viewer');
-  v.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; s = { x: e.clientX, y: e.clientY, t: performance.now(), ax: null }; vAnim?.stop(); });
+  const v = $('viewer'), P = new Map();
+  let s = null, pin = null, lastTap = 0;
+  v.addEventListener('pointerdown', e => {
+    if (e.target.closest("button")) return; try { v.setPointerCapture(e.pointerId); } catch (err) {}
+    P.set(e.pointerId, { x: e.clientX, y: e.clientY }); vAnim?.stop();
+    if (P.size === 2) { const [a, b] = [...P.values()]; pin = { g: Math.hypot(a.x - b.x, a.y - b.y), s0: zs, x0: zx, y0: zy, cx: (a.x + b.x) / 2 - innerWidth / 2, cy: (a.y + b.y) / 2 - innerHeight / 2 }; s = null; return; }
+    s = { x: e.clientX, y: e.clientY, t: performance.now(), ax: null, zx, zy };
+  });
   v.addEventListener('pointermove', e => {
+    if (!P.has(e.pointerId)) return; P.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pin && P.size === 2) {
+      const [a, b] = [...P.values()], g = Math.hypot(a.x - b.x, a.y - b.y), cx = (a.x + b.x) / 2 - innerWidth / 2, cy = (a.y + b.y) / 2 - innerHeight / 2;
+      let ns = pin.s0 * g / pin.g; ns = ns < 1 ? 1 - (1 - ns) * 0.4 : ns > 5 ? 5 + (ns - 5) * 0.3 : ns; // rubber band at both ends
+      const k = ns / pin.s0; zs = ns; zx = cx - (pin.cx - pin.x0) * k; zy = cy - (pin.cy - pin.y0) * k; applyZoom(); return;
+    }
     if (!s) return; const dx = e.clientX - s.x, dy = e.clientY - s.y;
+    if (zs > 1.01) { zx = s.zx + dx; zy = s.zy + dy; applyZoom(); return; } // pan a zoomed photo
     if (!s.ax && Math.hypot(dx, dy) > 8) s.ax = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
     if (s.ax === 'x') setVX(dx);
     if (s.ax === 'y' && dy > 0) { setVX(0, dy, 1 - Math.min(0.3, dy / 1200)); v.style.background = `rgba(0,0,0,${1 - Math.min(0.7, dy / 400)})`; }
   });
   const end = e => {
-    if (!s) return; const dx = e.clientX - s.x, dy = e.clientY - s.y, dt = performance.now() - s.t, ax = s.ax; s = null;
+    if (!P.has(e.pointerId)) return; P.delete(e.pointerId);
+    if (pin) { if (P.size < 2) { pin = null; const ns = Math.max(1, Math.min(5, zs)); zoomTo(ns, ns === 1 ? 0 : zx, ns === 1 ? 0 : zy); } s = null; return; }
+    if (!s) return; const dx = e.clientX - s.x, dy = e.clientY - s.y, dt = performance.now() - s.t, ax = s.ax, st = s; s = null;
     v.style.background = '';
+    if (Math.hypot(dx, dy) < 8 && dt < 300) { // double tap toggles zoom at the finger
+      const now = performance.now();
+      if (now - lastTap < 300) { lastTap = 0; if (zs > 1.01) zoomTo(1, 0, 0); else { const cx = e.clientX - innerWidth / 2, cy = e.clientY - innerHeight / 2; zoomTo(2.5, -cx * 1.5, -cy * 1.5); } }
+      else lastTap = now;
+      return;
+    }
+    if (zs > 1.01) { const [x, y] = clampPan(zs, zx, zy); if (x !== zx || y !== zy) zoomTo(zs, x, y); return; }
     if (ax === 'x') {
       const dir = (dx < -innerWidth / 4 || (dx < -30 && dt < 250)) ? 1 : (dx > innerWidth / 4 || (dx > 30 && dt < 250)) ? -1 : 0;
-      vAnim = spring(vx, -dir * innerWidth, x => setVX(x), { stiffness: 320, damping: 34, onComplete: () => { if (dir) { vi = (vi + dir + photos.length) % photos.length; renderStrip(); } } });
+      vAnim = spring(vx, -dir * innerWidth, x => setVX(x), { stiffness: 320, damping: 34, onComplete: () => { if (dir) { vi = (vi + dir + photos.length) % photos.length; renderStrip(); haptic(); } } });
     } else if (ax === 'y') {
       if (dy > 120 || (dy > 40 && dt < 250)) closeViewer(); else spring(dy, 0, y => setVX(0, y), { stiffness: 400, damping: 34 });
     }
@@ -771,15 +881,25 @@ function updatePins() {
     g.x += o.x; g.y += o.y; g.items.push(o.p);
     if (!g.rep || o.p === current || (g.rep !== current && o.p.utc > g.rep.utc)) g.rep = o.p;
   }
-  clusters = [...groups.values()].map(g => ({ x: g.x / g.items.length, y: g.y / g.items.length, rep: g.rep, items: g.items }));
-  clusters.sort((a, b) => a.y - b.y);
+  const keys = [...groups.keys()].sort();
+  let cl = keys.map(k => { const g = groups.get(k); return { x: g.x / g.items.length, y: g.y / g.items.length, rep: g.rep, items: g.items }; });
+  // neighbouring cells can still land on top of each other: fold those together (order is fixed, so it does not flicker)
+  for (let i = 0; i < cl.length; i++) for (let j = i + 1; j < cl.length; j++) {
+    const A = cl[i], B = cl[j]; if (!B || Math.hypot(A.x - B.x, A.y - B.y) > gap) continue;
+    const n = A.items.length + B.items.length;
+    A.x = (A.x * A.items.length + B.x * B.items.length) / n; A.y = (A.y * A.items.length + B.y * B.items.length) / n;
+    if (B.rep === current || (A.rep !== current && B.rep.utc > A.rep.utc)) A.rep = B.rep;
+    A.items = A.items.concat(B.items); cl.splice(j, 1); j = i;
+  }
+  clusters = cl.sort((a, b) => a.y - b.y);
   clusters.forEach((c, i) => {
     let m = pinPool[i];
     if (!m) { m = new THREE.Mesh(pinGeo, new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, toneMapped: false, side: THREE.DoubleSide })); pinPool.push(m); ui.add(m); }
     m.visible = true;
     const sel = c.items.includes(current);
     m.material.map = pinTexture(c.rep, c.items.length, sel); m.material.needsUpdate = m.material.map !== m.userData.map; m.userData.map = m.material.map;
-    const s = size * (sel ? 1.2 : 1) * 192 / 148;
+    const pop = pinPop && c.items.includes(pinPop.p) ? Math.max(0, 1 - (performance.now() - pinPop.t) / 260) : 0;
+    const s = size * (sel ? 1.2 : 1) * (1 + 0.18 * Math.sin(pop * Math.PI)) * 192 / 148;
     m.position.set(c.x + s * (96 - 88) / 192, c.y - s * (104 - 96) / 192, 0); m.scale.set(s, -s, 1);
     m.renderOrder = sel ? 2 : 1;
   });
@@ -788,7 +908,7 @@ function updatePins() {
 
 // ---------- liquid glass (shader adapted from liquidGL by NaughtyDuk, MIT) ----------
 let fbTex = null, glassOK = true;
-const glassEls = ['top', 'toast', 'card', 'sheet'].map(id => $(id));
+const glassEls = ['top', 'compass', 'toast', 'card', 'sheet'].map(id => $(id));
 const glassMat = () => new THREE.ShaderMaterial({
   transparent: true, depthTest: false, depthWrite: false, toneMapped: false, side: THREE.DoubleSide,
   uniforms: { tex: { value: null }, buf: { value: new THREE.Vector2() }, dpr: { value: DPR }, size: { value: new THREE.Vector2() }, m: { value: 24 }, rad: { value: 26 }, alpha: { value: 1 } },
@@ -823,6 +943,7 @@ const glassMat = () => new THREE.ShaderMaterial({
       col.b = mix(col.b, texture2D(tex, (fc + ob * .75) / buf).b, e * .6);
       float l = dot(col, vec3(.299, .587, .114));
       col = mix(vec3(l), col, 1.35);                         // vibrancy
+      col = mix(col, col * .55, smoothstep(.35, .8, l));     // adapt: darker over bright imagery so white text stays readable
       col = col * .78 + vec3(.035, .04, .05);                // dark tint for legibility
       float rimL = 1. - smoothstep(0., 1.4, inside);
       float lit = dot(n, normalize(vec2(-.45, -.9)));
@@ -847,31 +968,21 @@ function updateGlass() {
   }
 }
 
-// ---------- globe interaction ----------
-{
-  let down = null, lastTap = 0;
-  canvas.addEventListener('pointerdown', e => { down = e.isPrimary ? { x: e.clientX, y: e.clientY, t: performance.now() } : null; });
-  canvas.addEventListener('pointerup', e => {
-    if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8 || performance.now() - down.t > 450) return;
-    const hit = clusters.slice().reverse().find(c => Math.hypot(c.x - e.clientX, c.y - e.clientY) < 32);
-    if (hit) {
-      const spread = Math.max(...hit.items.map(p => ll2v(p.lat, p.lon).angleTo(ll2v(hit.rep.lat, hit.rep.lon))));
-      if (hit.items.length > 1 && spread > 0.0005 && camera.position.length() > 1.2) { // zoom into the group like Photos
-        const avg = hit.items.reduce((a, p) => a.add(ll2v(p.lat, p.lon)), new THREE.Vector3()).normalize();
-        const lat = Math.asin(avg.y) * R2D, lon = Math.atan2(-avg.z, avg.x) * R2D;
-        flyTo({ lat, lon }, { dist: Math.max(1.13, 1 + (camera.position.length() - 1) * 0.4), lift: 0.2, dur: 0.9 });
-      } else showCard(hit.items.includes(current) ? current : hit.rep, true);
-      lastTap = 0; return;
-    }
-    const now = performance.now();
-    if (now - lastTap < 320) { // double tap: zoom toward point (Maps style)
-      const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1), camera);
-      const h = ray.intersectObject(earth)[0];
-      if (h) { const v = h.point.normalize(); flyTo({ lat: Math.asin(v.y) * R2D, lon: Math.atan2(-v.z, v.x) * R2D }, { dist: Math.max(1.13, 1 + (camera.position.length() - 1) * 0.5), lift: 0, dur: 0.6 }); }
-      lastTap = 0;
-    } else lastTap = now;
-  });
-}
+// ---------- globe taps ----------
+nav.onPinTap = (x, y) => {
+  const hit = clusters.slice().reverse().find(c => Math.hypot(c.x - x, c.y - y) < 34);
+  if (!hit) return false;
+  haptic(); pinPop = { p: hit.rep, t: performance.now() };
+  const spread = Math.max(...hit.items.map(p => ll2v(p.lat, p.lon).angleTo(ll2v(hit.rep.lat, hit.rep.lon))));
+  if (hit.items.length > 1 && spread > 0.0005 && camera.position.length() > 1 + MIN_ALT * 4) nav.zoomAt(hit.x, hit.y, 0.35, 0.55); // open the group like Photos
+  else showCard(hit.items.includes(current) ? current : hit.rep, true);
+  return true;
+};
+nav.onTap = () => { // tapping empty space deselects, like Maps
+  if (current && !playing) { hideCard(); setTime(0, null); }
+};
+let pinPop = null;
+$('compass').onclick = () => { nav.northUp(); haptic(); };
 
 // ---------- labels for sky bodies ----------
 function place(el, obj) {
@@ -904,7 +1015,7 @@ function resize() {
   renderer.setSize(w, h, false); camera.aspect = w / h; camera.fov = w < h ? 52 : 40; camera.updateProjectionMatrix();
   oc.right = w; oc.bottom = h; oc.updateProjectionMatrix();
   fbTex?.dispose(); fbTex = new THREE.FramebufferTexture(canvas.width, canvas.height);
-  if (!detent) setY(sheetRange());
+  setY(detentY(detent));
 }
 addEventListener('resize', resize);
 
@@ -922,6 +1033,7 @@ function frame(now) {
   const lvl = tiles.update(now, innerHeight);
   $('attr').style.display = lvl ? '' : 'none';
   nav.frame(dt);
+  { const h = nav.heading(), cp = $('compass'); const on = Math.abs(h) > 0.05 && camera.position.length() < 6; if (cp.classList.contains('on') !== on) cp.classList.toggle('on', on); if (on) cp.firstElementChild.style.transform = `rotate(${h}rad)`; }
   { // warm forward scatter when the sun sits on the earth's limb (sunrise seen from orbit)
     const toSun = sun.position.clone().sub(camera.position).normalize(), toC = camera.position.clone().negate().normalize();
     const a = Math.acos(Math.min(1, toSun.dot(toC))), er = Math.asin(Math.min(1, 1 / camera.position.length()));
