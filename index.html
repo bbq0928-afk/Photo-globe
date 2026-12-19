@@ -114,13 +114,7 @@ label.wide{position:relative;cursor:pointer}
     <p class="fine" id="spaceInfo" style="margin-top:8px">불러오는 중…</p>
     <h3>사진첩 한꺼번에 가져오기</h3>
     <div class="help"><b>단축어 앱</b>으로 사진첩 전체의 위치·날짜·작은 사진을 파일 하나로 만든 뒤, 아래 버튼으로 그 파일을 고르면 한 번에 올라가요. 단축어는 처음 한 번만 만들면 돼요.
-      <details id="sc"><summary>단축어 만드는 법 요약</summary>
-      <ol>
-        <li><b>사진 찾기</b>: 정렬 <b>촬영일 · 최신순</b>, 제한 켜고 처음엔 100장으로 시험.</li>
-        <li><b>각 항목을 반복</b> 안에서: <b>이미지에서 세부사항 가져오기 → 위치</b>, <b>만약</b> 위치에 값이 있으면 위도·경도·촬영일(ISO 8601)을 꺼내고, <b>이미지 크기 조절</b>(너비 200) → <b>이미지 변환</b>(JPEG 60%) → <b>Base64 인코딩</b>(줄 바꿈 없음) → <b>텍스트</b>: 위도|경도|날짜|Base64|</li>
-        <li>반복 끝 바로 앞에 <b>아무것도 없음</b>을 넣으면 메모리가 덜 쌓여요.</li>
-        <li>반복 뒤 <b>텍스트 합치기</b>(구분자: 새로운 줄) → <b>파일 저장</b>은 <b>나의 iPhone</b> 폴더에, 이름 photo-globe.txt.</li>
-      </ol>자세한 단계별 안내는 따로 정리 중이에요. 파일은 폰 안에만 두는 걸 권해요.</details>
+      <p style="margin:8px 0 0"><a href="https://claude.ai/artifact/WjxmPTXysUPQSMLrVvp44r" style="color:var(--acc);font-weight:600">단축어 만드는 법 단계별 안내 열기</a><br>실행하면 기간을 물어보고 그 기간의 사진만 모아 photo-globe.txt로 저장해요. 파일은 폰 안에 두는 걸 권해요.</p>
       <label class="wide" style="margin-top:12px"><span>단축어 파일 가져오기</span><input id="sfile" type="file" accept=".txt,.json,text/plain" style="position:absolute;opacity:0;width:1px;height:1px"></label>
     </div>
     <h3>가본 나라</h3><div id="chips"><span class="chip none">아직 없어요</span></div>
