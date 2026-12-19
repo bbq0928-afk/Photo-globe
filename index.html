@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>내 사진 지구</title>
+<meta name="claude:search" content="사진의 GPS 위치를 우주에 떠 있는 실사 3D 지구 위에 썸네일 핀으로 띄워 주는 웹앱입니다. 손가락으로 지구를 돌리고 확대하며 찍은 장소를 보고, 사진을 누르면 찍은 그 시각의 햇빛으로 지구가 바뀝니다. 날짜순 여행 경로 재생, 사진 묶음 핀, 가본 나라 칠하기가 있고 화면은 유리 질감 UI입니다. 사진 지도, 지구본 여행 기록 앱과 비슷합니다.">
+<style>
+:root{color-scheme:dark;--ink:#f4f7fb;--dim:rgba(235,240,248,.66);--acc:#ffb547;--r:26px}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:#000;color:var(--ink);font:16px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Apple SD Gothic Neo","Noto Sans KR",system-ui,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-font-smoothing:antialiased}
+canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible,label:focus-within{outline:2px solid var(--acc);outline-offset:2px}
+svg{width:22px;height:22px;display:block}
+.glass{position:fixed;border-radius:var(--r);text-shadow:0 1px 2px rgba(0,0,0,.35)}
+/* fallback when WebGL glass is unavailable */
+body.cssglass .glass{background:rgba(28,32,40,.42);-webkit-backdrop-filter:blur(18px) saturate(1.6);backdrop-filter:blur(18px) saturate(1.6);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 0 0 .5px rgba(255,255,255,.25),0 8px 30px rgba(0,0,0,.35)}
+#top{top:calc(env(safe-area-inset-top) + 10px);left:50%;transform:translateX(-50%);max-width:calc(100% - 24px);padding:9px 10px 9px 18px;display:flex;align-items:center;gap:10px;border-radius:999px}
+#top div{display:flex;flex-direction:column;line-height:1.2}
+#top strong{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#top span{font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#nowBtn{flex:none;height:32px;padding:0 12px;border-radius:999px;background:var(--acc);color:#1d1406;font-size:14px;font-weight:600;display:none}
+#nowBtn.on{display:block}
+#toast{top:calc(env(safe-area-inset-top) + 70px);left:12px;right:12px;margin:auto;max-width:520px;padding:12px 16px;font-size:14px;line-height:1.45;display:none;border-radius:22px}
+#toast.on{display:block}
+#toast b{color:var(--acc);font-weight:600}
+#sheet{left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 10px);margin:auto;max-width:560px;height:min(72vh,640px);border-radius:32px;display:flex;flex-direction:column;will-change:transform}
+.grab{height:22px;flex:none;display:grid;place-items:center;touch-action:none;cursor:grab}
+.grab::after{content:"";width:38px;height:5px;border-radius:3px;background:rgba(255,255,255,.4)}
+.row{display:flex;align-items:center;gap:10px;padding:0 14px 0 20px;height:60px;flex:none;touch-action:none}
+.sum{flex:1;display:flex;flex-direction:column;line-height:1.25}
+.sum strong{font-size:17px;font-weight:600}
+.sum span{font-size:13px;color:var(--dim)}
+.ib{width:48px;height:48px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.13);flex:none;position:relative}
+.ib.acc{background:var(--acc);color:#1d1406}
+.ib input{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer}
+#more{flex:1;overflow-y:auto;padding:6px 20px 24px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+#more h3{font-size:13px;font-weight:600;color:var(--dim);margin:16px 0 8px}
+#chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-size:14px;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.12)}
+.chip.none{color:var(--dim);background:none;padding-left:0}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(76px,1fr));gap:3px;border-radius:14px;overflow:hidden}
+#grid button{aspect-ratio:1;background:#222 center/cover no-repeat}
+.wide{width:100%;min-height:48px;border-radius:14px;background:rgba(255,255,255,.1);margin-top:10px;font-size:15px;display:flex;align-items:center;justify-content:center;gap:8px}
+.wide.danger{color:#ff8a80}
+.fine{font-size:12px;color:var(--dim);margin-top:16px;line-height:1.5;-webkit-user-select:text;user-select:text}
+.fine a{color:var(--dim)}
+.help{font-size:14px;line-height:1.5;background:rgba(255,255,255,.08);border-radius:16px;padding:12px 14px}
+.help ol{margin:6px 0 0;padding-left:20px}
+.help li{margin:4px 0}
+.help summary{margin-top:8px;cursor:pointer;color:var(--ink);font-weight:600}
+label.wide{position:relative;cursor:pointer}
+.help b{color:var(--acc);font-weight:600}
+#card{left:10px;right:10px;margin:auto;max-width:560px;height:84px;border-radius:24px;display:none;align-items:center;gap:12px;padding:0 8px 0 10px}
+#card.on{display:flex}
+#copen{flex:1;display:flex;align-items:center;gap:12px;height:100%;text-align:left}
+#card img{width:64px;height:64px;border-radius:16px;object-fit:cover;flex:none;background:#222}
+#card .t{flex:1;display:flex;flex-direction:column;line-height:1.3;text-align:left}
+#card .t strong{font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#card .t span{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#card .nav{display:flex;gap:2px}
+#card .nav button{width:40px;height:44px;display:grid;place-items:center;border-radius:12px}
+#labels .lbl{position:fixed;left:0;top:0;font-size:12px;color:rgba(230,236,245,.85);pointer-events:none;white-space:nowrap;text-shadow:0 0 4px #000}
+#attr{position:fixed;right:10px;top:calc(env(safe-area-inset-top) + 66px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
+#load{position:fixed;inset:0;display:grid;place-items:center;color:var(--dim);font-size:14px;pointer-events:none;transition:opacity .6s}
+#viewer{position:fixed;inset:0;background:#000;display:none;z-index:10;touch-action:none;overflow:hidden}
+#viewer.on{display:block}
+#strip{position:absolute;inset:0;display:flex;will-change:transform}
+#strip figure{flex:none;width:100vw;height:100%;margin:0;display:grid;place-items:center}
+#strip img{max-width:100%;max-height:100%;object-fit:contain;pointer-events:none;-webkit-user-drag:none}
+.vg{position:absolute;background:rgba(40,44,52,.45);-webkit-backdrop-filter:blur(20px) saturate(1.8);backdrop-filter:blur(20px) saturate(1.8);box-shadow:inset 0 1px 0 rgba(255,255,255,.3),inset 0 0 0 .5px rgba(255,255,255,.2)}
+#vclose{top:calc(env(safe-area-inset-top) + 10px);left:12px;width:44px;height:44px;border-radius:50%;display:grid;place-items:center}
+#vinfo{left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom) + 12px);margin:auto;max-width:520px;border-radius:24px;padding:10px 10px 10px 18px;display:flex;align-items:center;gap:10px}
+#vinfo div{flex:1;display:flex;flex-direction:column;line-height:1.3}
+#vinfo strong{font-size:15px;font-weight:600}
+#vinfo span{font-size:13px;color:var(--dim)}
+#vgo{height:40px;padding:0 14px;border-radius:999px;background:rgba(255,255,255,.16);font-size:14px;white-space:nowrap}
+@media(prefers-reduced-motion:reduce){#attr{position:fixed;right:10px;top:calc(env(safe-area-inset-top) + 66px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
+#load{transition:none}}
+</style>
+<script type="importmap">{"imports":{"three":"./lib/three.module.min.js"}}</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="load">지구를 불러오는 중…</div>
+<div id="labels"></div>
+<div id="attr" style="display:none">위성 사진 © Esri, Maxar, Earthstar Geographics</div>
+
+<div id="top" class="glass"><div><strong id="clockT">지금</strong><span id="clockS">실제 태양 위치 기준 낮과 밤</span></div><button id="nowBtn">지금</button></div>
+<div id="toast" class="glass" role="status"></div>
+
+<div id="card" class="glass">
+  <button id="copen" aria-label="사진 크게 보기"><img id="cimg" alt=""><span class="t"><strong id="ctitle"></strong><span id="csub"></span></span></button>
+  <span class="nav"><button id="cprev" aria-label="이전 사진" data-i="chevron-left"></button><button id="cnext" aria-label="다음 사진" data-i="chevron-right"></button><button id="cclose" aria-label="닫기" data-i="x"></button></span>
+</div>
+
+<section id="sheet" class="glass" aria-label="내 사진">
+  <div class="grab" id="grab"></div>
+  <div class="row" id="row">
+    <div class="sum"><strong id="sum">샘플 핀 6개</strong><span id="sub">가본 나라 0개국</span></div>
+    <button class="ib" id="play" aria-label="날짜순 재생" data-i="play"></button>
+    <label class="ib acc" aria-label="사진 추가"><span data-i="plus"></span><input id="file" type="file" accept="image/*" multiple></label>
+  </div>
+  <div id="more">
+    <div class="help" id="help"><b>위치가 붙은 채로 고르는 법</b> (아이폰)
+      <ol><li>오른쪽 위 <b>+</b>를 누르고 <b>사진 보관함</b>을 고릅니다.</li><li>선택 창 위쪽의 <b>옵션</b>을 누르고 <b>위치</b>를 켭니다.</li><li>사진을 손가락으로 쓸어 여러 장 고른 뒤 <b>추가</b>를 누릅니다.</li></ol>
+      옵션에서 위치를 켜지 않으면 iOS가 위치를 지운 채로 넘겨서 지구에 올릴 수 없어요. 사진은 이 폰 밖으로 나가지 않습니다.</div>
+    <h3>사진첩 한꺼번에 가져오기</h3>
+    <div class="help"><b>단축어 앱</b>으로 사진첩 전체의 위치·날짜·작은 사진을 파일 하나로 만든 뒤, 아래 버튼으로 그 파일을 고르면 한 번에 올라가요. 단축어는 처음 한 번만 만들면 돼요.
+      <details id="sc"><summary>단축어 만드는 법 (약 10분)</summary>
+      <ol>
+        <li>단축어 앱 → <b>+</b> → 이름을 <b>사진 지구 내보내기</b>로 정합니다.</li>
+        <li><b>사진 찾기</b> 추가 → 필터 없이, 정렬 <b>생성일 · 최신순</b>, <b>제한</b> 켜고 500장(처음엔 100장으로 시험).</li>
+        <li><b>각 항목을 반복</b> 추가. 아래 a~g는 모두 반복 안쪽에 넣습니다.
+          <br>a. <b>이미지에서 세부사항 가져오기</b> → <b>위치</b>
+          <br>b. <b>위치에서 세부사항 가져오기</b> → <b>위도</b>, 같은 동작 하나 더 → <b>경도</b>
+          <br>c. <b>이미지에서 세부사항 가져오기</b>(입력: 반복 항목) → <b>촬영일</b>, 이어서 <b>날짜 포맷</b> → <b>ISO 8601</b>, 시간 포함
+          <br>d. <b>이미지 크기 조절</b>(입력: 반복 항목) → 너비 200
+          <br>e. <b>이미지 변환</b> → JPEG, 품질 60%
+          <br>f. <b>Base64 인코딩</b> → 줄 바꿈 <b>없음</b>
+          <br>g. <b>텍스트</b>: 위도|경도|포맷된 날짜|Base64 인코딩 결과 (변수 네 개를 세로막대 <b>|</b>로 이어 붙임)</li>
+        <li>반복 끝 다음에 <b>텍스트 결합</b> → 구분자 <b>새로운 줄</b>.</li>
+        <li><b>파일 저장</b> → iCloud Drive, 이름 <b>photo-globe.txt</b>, 덮어쓰기 켬.</li>
+        <li>단축어를 실행하고 끝나면 아래 버튼으로 그 파일을 고릅니다.</li>
+      </ol>위치 없는 사진은 자동으로 건너뛰어요. 사진이 많으면 단축어가 몇 분 걸릴 수 있어요.</details>
+      <label class="wide" style="margin-top:12px"><span>단축어 파일 가져오기</span><input id="sfile" type="file" accept=".txt,.json,text/plain" style="position:absolute;opacity:0;width:1px;height:1px"></label>
+    </div>
+    <h3>가본 나라</h3><div id="chips"><span class="chip none">아직 없어요</span></div>
+    <h3>사진</h3><div id="grid"></div>
+    <button class="wide" id="replay"><span data-i="play"></span>여행 경로 처음부터 재생</button>
+    <button class="wide danger" id="clear"><span data-i="trash-2"></span>내 사진 모두 지우기</button>
+    <p class="fine">지구 낮·밤 사진: NASA Blue Marble, Black Marble · 하늘·구름·달: three.js 예제 텍스처 · 국경: Natural Earth · 유리 효과: liquidGL(MIT) 셰이더를 응용 · 움직임: Motion(MIT) · 아이콘: Lucide(ISC) · EXIF: exifr(MIT) · 확대 시 위성 사진: Esri World Imagery(Esri, Maxar, Earthstar Geographics), 대체 EOX Sentinel-2 cloudless(contains modified Copernicus Sentinel data). 확대해서 볼 때는 보고 있는 지역의 지도 조각을 그 서비스에서 받아 오므로, 어느 지역을 보는지는 그 서비스에 전달돼요. 사진 자체는 폰 밖으로 나가지 않아요. 라이선스 전문은 <a href="LICENSES.txt">LICENSES.txt</a>. 해와 달, 행성 위치는 근사식으로 계산해 실제와 조금 다를 수 있어요.</p>
+  </div>
+</section>
+
+<div id="viewer" role="dialog" aria-label="사진 보기">
+  <div id="strip"></div>
+  <button id="vclose" class="vg" aria-label="닫기" data-i="x"></button>
+  <div id="vinfo" class="vg"><div><strong id="vtitle"></strong><span id="vsub"></span></div><button id="vgo">지구에서 보기</button></div>
+</div>
+
+<script src="lib/exifr.js"></script>
+<script src="lib/motion.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
