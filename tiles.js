@@ -103,7 +103,7 @@ export function createTiles({ scene, camera, renderer, uniforms }) {
       t.mesh.visible = f.value > 0.01;
     }
     if (now - last < 150) return level; last = now;
-    if (alt > 0.6) { active = new Set(); level = 0; prune(now); return 0; }
+    if (alt > 1.2) { active = new Set(); level = 0; prune(now); return 0; }
     const dir = tmp.copy(camera.position).normalize();
     const lat = Math.asin(dir.y) / D2R, lon = Math.atan2(-dir.z, dir.x) / D2R;
     const upp = 2 * alt * Math.tan(camera.fov * D2R / 2) / H; // earth radii per css px at nadir

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { OrbitControls } from './lib/OrbitControls.js';
 import { createTiles } from './tiles.js';
+import { createSpace } from './space.js';
+import { Lensflare, LensflareElement } from './lib/Lensflare.js';
 
 const $ = id => document.getElementById(id);
 const D2R = Math.PI / 180, R2D = 180 / Math.PI;
@@ -70,27 +71,82 @@ const canvas = $('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false });
 const DPR = Math.min(devicePixelRatio || 1, 3);
 renderer.setPixelRatio(DPR);
-renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.15;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.3;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
-const controls = new OrbitControls(camera, canvas);
-controls.enablePan = false; controls.enableDamping = true; controls.dampingFactor = 0.06;
-controls.minDistance = 1.00002; controls.maxDistance = 9; controls.enableZoom = false;
+// ---------- Maps-style globe gestures: the spot under your finger stays under your finger ----------
 const MIN_ALT = 0.00002, MAX_ALT = 8;
-const setAlt = a => { flight = null; controls.enabled = true; camera.position.setLength(1 + Math.max(MIN_ALT, Math.min(MAX_ALT, a))); };
-{ // altitude-based pinch & wheel zoom (multiplicative on height, like Maps)
-  const pts = new Map(); let pd = 0;
-  const gap = () => { const [a, b] = [...pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
-  canvas.addEventListener('pointerdown', e => { pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size === 2) pd = gap(); });
-  canvas.addEventListener('pointermove', e => {
-    if (!pts.has(e.pointerId)) return; pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pts.size === 2) { const g = gap(); if (pd > 0 && g > 0) setAlt((camera.position.length() - 1) * pd / g); pd = g; }
+const controls = { enabled: true, update() {} };
+const nav = (() => {
+  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), sph = new THREE.Sphere(new THREE.Vector3(), 1), hitV = new THREE.Vector3();
+  const pts = new Map();
+  let anchor = null, lastGap = 0, lastAng = 0, vel = null, zoomVel = 0, lastT = 0, moved = false, twoTap = null;
+  function hit(x, y) { // point on the unit sphere under a screen point (closest silhouette point if off-globe)
+    ndc.set(x / innerWidth * 2 - 1, -y / innerHeight * 2 + 1); ray.setFromCamera(ndc, camera);
+    if (ray.ray.intersectSphere(sph, hitV)) return hitV.clone().normalize();
+    const t = -ray.ray.origin.dot(ray.ray.direction);
+    return ray.ray.origin.clone().addScaledVector(ray.ray.direction, t).normalize();
+  }
+  const rot = q => { camera.position.applyQuaternion(q); camera.quaternion.premultiply(q); };
+  const keep = (P, x, y) => { const now = hit(x, y); const q = new THREE.Quaternion().setFromUnitVectors(now, P); rot(q); return q; };
+  const setDist = d => camera.position.setLength(Math.max(1 + MIN_ALT, Math.min(1 + MAX_ALT, d)));
+  const mid = () => { const v = [...pts.values()]; return v.length === 2 ? { x: (v[0].x + v[1].x) / 2, y: (v[0].y + v[1].y) / 2, g: Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y), a: Math.atan2(v[1].y - v[0].y, v[1].x - v[0].x) } : { ...v[0], g: 0, a: 0 }; };
+  function regrip() { const m = mid(); anchor = hit(m.x, m.y); lastGap = m.g; lastAng = m.a; }
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture?.(e.pointerId);
+    if (flight) flight = null;
+    vel = null; zoomVel = 0;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size > 2) return;
+    regrip(); lastT = performance.now(); moved = false;
+    twoTap = pts.size === 2 ? { t: performance.now() } : null;
   });
-  const up = e => { pts.delete(e.pointerId); pd = pts.size === 2 ? gap() : 0; };
+  canvas.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId) || !anchor) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size > 2) return;
+    const m = mid(), now = performance.now(), dt = Math.max(1, now - lastT) / 1000; lastT = now;
+    if (pts.size === 2 && lastGap > 0 && m.g > 0) {
+      const r = lastGap / m.g;
+      if (Math.abs(r - 1) > 0.002) { const alt = camera.position.length() - 1; setDist(1 + alt * r); zoomVel = Math.log(r) / dt; moved = true; }
+      const da = m.a - lastAng;
+      if (Math.abs(da) > 0.002 && Math.abs(da) < 1) { rot(new THREE.Quaternion().setFromAxisAngle(anchor, da)); moved = true; } // twist
+      lastGap = m.g; lastAng = m.a;
+    }
+    const q = keep(anchor, m.x, m.y);
+    const ang = 2 * Math.acos(Math.min(1, Math.abs(q.w)));
+    if (ang > 1e-6) { moved = true; vel = { axis: new THREE.Vector3(q.x, q.y, q.z).normalize().multiplyScalar(Math.sign(q.w) || 1), w: ang / dt }; }
+    else vel = null;
+  });
+  const up = e => {
+    if (!pts.has(e.pointerId)) return;
+    const wasTwo = pts.size === 2;
+    pts.delete(e.pointerId);
+    if (wasTwo && twoTap && !moved && performance.now() - twoTap.t < 300) { // two-finger tap: zoom out
+      const d = camera.position.length(); M.animate(d, Math.min(1 + MAX_ALT, 1 + (d - 1) * 2.2), { duration: 0.45, ease: [0.2, 0, 0, 1], onUpdate: setDist });
+    }
+    if (pts.size) { regrip(); vel = null; zoomVel = 0; return; } // lifting one finger never jumps
+    anchor = null;
+    if (performance.now() - lastT > 80) { vel = null; zoomVel = 0; }
+    if (vel && vel.w > 25) vel.w = 25;
+    if (!wasTwo) zoomVel = 0;
+  };
   canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
-  canvas.addEventListener('wheel', e => { e.preventDefault(); setAlt((camera.position.length() - 1) * Math.exp(e.deltaY * 0.0015)); }, { passive: false });
-}
-camera.position.copy(ll2v(30, 127, innerWidth < innerHeight ? 4.8 : 3.4));
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault(); vel = null; if (flight) flight = null;
+    const P = hit(e.clientX, e.clientY), alt = camera.position.length() - 1;
+    setDist(1 + alt * Math.exp(e.deltaY * 0.0015)); keep(P, e.clientX, e.clientY);
+  }, { passive: false });
+  return {
+    frame(dt) { // inertia (glide), like Maps
+      if (anchor || flight) return;
+      if (vel && vel.w > 0.0005) { rot(new THREE.Quaternion().setFromAxisAngle(vel.axis, vel.w * dt)); vel.w *= Math.exp(-dt * 4.5); } else vel = null;
+      if (Math.abs(zoomVel) > 0.02) { const alt = camera.position.length() - 1; setDist(1 + alt * Math.exp(zoomVel * dt)); zoomVel *= Math.exp(-dt * 6); } else zoomVel = 0;
+    }
+  };
+})();
+
+{ const n0 = days(Date.now()), s0 = sunPos(n0); camera.position.copy(ll2v(Math.max(-35, Math.min(35, s0.lat + 15)), s0.lon - 55, innerWidth < innerHeight ? 4.8 : 3.4)); camera.lookAt(0, 0, 0); }
 
 const loader = new THREE.TextureLoader();
 const aniso = renderer.capabilities.getMaxAnisotropy();
@@ -101,14 +157,15 @@ const px1 = rgba => { const t = new THREE.DataTexture(new Uint8Array(rgba), 1, 1
 
 const sunDir = new THREE.Vector3(1, 0, 0);
 const cloudOff = { value: 0 };
+const cloudU = { tex: { value: null }, chan: { value: new THREE.Vector4(1, 0, 0, 0) }, live: { value: 0 } };
 const visitTex = new THREE.CanvasTexture(document.createElement('canvas'));
 const earthMat = new THREE.ShaderMaterial({
   uniforms: { day: { value: px1([20, 40, 80, 255]) }, night: { value: px1([0, 0, 0, 255]) }, spec: { value: px1([0, 0, 0, 255]) },
-    nrm: { value: px1([128, 128, 255, 255]) }, clouds: { value: px1([0, 0, 0, 255]) }, visit: { value: px1([0, 0, 0, 255]) },
+    nrm: { value: px1([128, 128, 255, 255]) }, clouds: cloudU.tex, cch: cloudU.chan, clive: cloudU.live, visit: { value: px1([0, 0, 0, 255]) },
     cOff: cloudOff, sun: { value: sunDir } },
   vertexShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vW;
     void main(){ vUv=uv; vN=normalize(position); vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; gl_Position=projectionMatrix*viewMatrix*w; }`,
-  fragmentShader: `uniform sampler2D day, night, spec, nrm, clouds, visit; uniform float cOff; uniform vec3 sun;
+  fragmentShader: `uniform sampler2D day, night, spec, nrm, clouds, visit; uniform float cOff, clive; uniform vec4 cch; uniform vec3 sun;
     varying vec2 vUv; varying vec3 vN; varying vec3 vW;
     void main(){
       vec3 N0 = normalize(vN), L = normalize(sun), V = normalize(cameraPosition - vW);
@@ -119,12 +176,12 @@ const earthMat = new THREE.ShaderMaterial({
       float lit = smoothstep(-0.10, 0.12, d0);
       vec3 dc = texture2D(day, vUv).rgb, nc = texture2D(night, vUv).rgb;
       float water = texture2D(spec, vUv).r;
-      float cs = texture2D(clouds, vUv + vec2(cOff, 0.) - vec2(L.x, L.y) * 0.0015).r;
+      float cs = dot(texture2D(clouds, vUv + vec2(cOff * (1. - clive), 0.) - vec2(L.x, L.y) * 0.0015), cch);
       vec2 vis = texture2D(visit, vUv).rg;
       vec3 H = normalize(L + V);
       float ndh = max(dot(N0, H), 0.);
       float fres = 0.04 + 0.96 * pow(1. - max(dot(N0, V), 0.), 5.);
-      float specT = (pow(ndh, 120.) * 1.6 + pow(ndh, 14.) * 0.12) * water * (1. - cs * 0.8) * lit;
+      float specT = (pow(ndh, 1400.) * 1.3 + pow(ndh, 90.) * 0.22 + pow(ndh, 12.) * 0.04) * water * (1. - cs * 0.8) * lit;
       vec3 sunCol = mix(vec3(1., 0.55, 0.3), vec3(1., 0.97, 0.92), smoothstep(0., 0.35, d0));
       dc = mix(dc, dc * vec3(1.25, 1.05, 0.75) + vec3(0.07, 0.04, 0.), vis.r * 0.6);
       vec3 dayCol = dc * sunCol * (0.02 + 1.15 * max(mix(d0, d, 0.6 * (1. - water)), 0.)) * (1. - cs * 0.45);
@@ -143,11 +200,12 @@ const earthMat = new THREE.ShaderMaterial({
 const earth = new THREE.Mesh(new THREE.SphereGeometry(1, 160, 80), earthMat);
 scene.add(earth);
 
+cloudU.tex.value = px1([0, 0, 0, 0]);
 const cloudMat = new THREE.ShaderMaterial({
-  uniforms: { clouds: { value: px1([0, 0, 0, 255]) }, cOff: cloudOff, sun: { value: sunDir }, cfade: { value: 1 } }, transparent: true, depthWrite: false,
+  uniforms: { clouds: cloudU.tex, cch: cloudU.chan, clive: cloudU.live, cOff: cloudOff, sun: { value: sunDir }, cfade: { value: 1 } }, transparent: true, depthWrite: false,
   vertexShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vW; void main(){ vUv=uv; vN=normalize(position); vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; gl_Position=projectionMatrix*viewMatrix*w; }`,
-  fragmentShader: `uniform sampler2D clouds; uniform float cOff, cfade; uniform vec3 sun; varying vec2 vUv; varying vec3 vN; varying vec3 vW;
-    void main(){ float a = texture2D(clouds, vUv + vec2(cOff, 0.)).r;
+  fragmentShader: `uniform sampler2D clouds; uniform float cOff, cfade, clive; uniform vec4 cch; uniform vec3 sun; varying vec2 vUv; varying vec3 vN; varying vec3 vW;
+    void main(){ float a = dot(texture2D(clouds, vUv + vec2(cOff * (1. - clive), 0.)), cch);
       float d = dot(vN, normalize(sun)), l = smoothstep(-0.12, 0.25, d);
       vec3 sc = mix(vec3(1., 0.6, 0.4), vec3(1.), smoothstep(0., 0.35, d));
       vec3 c = sc * (0.03 + 1.05 * max(d, 0.) + 0.08 * l);
@@ -171,8 +229,10 @@ scene.add(new THREE.Mesh(new THREE.SphereGeometry(1.04, 128, 64), new THREE.Shad
       gl_FragColor = vec4(c * g * 1.4 * l, 1.); }`
 })));
 
+// 8K Milky Way (Solar System Scope, CC BY 4.0, from ESO/NASA data); low-res cube map shows first
 scene.background = new THREE.CubeTextureLoader().setPath('tex/sky/').load(['px.jpg', 'nx.jpg', 'py.jpg', 'ny.jpg', 'pz.jpg', 'nz.jpg'], t => { t.colorSpace = THREE.SRGBColorSpace; });
-scene.backgroundIntensity = 0.55;
+scene.backgroundIntensity = 0.8;
+new THREE.TextureLoader().load('tex/sky8k.jpg', t => { t.mapping = THREE.EquirectangularReflectionMapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; scene.background = t; scene.backgroundIntensity = 1.05; });
 
 function glowTex(inner, outer) {
   const c = document.createElement('canvas'); c.width = c.height = 256;
@@ -182,8 +242,29 @@ function glowTex(inner, outer) {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 const spr = (map, s) => { const o = new THREE.Sprite(new THREE.SpriteMaterial({ map, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false })); o.scale.setScalar(s); scene.add(o); return o; };
-const sun = spr(glowTex('#ffffff', 'rgba(255,236,200,.22)'), 26);
-const glare = spr(glowTex('rgba(255,250,235,.5)', 'rgba(255,210,160,.06)'), 140);
+const sun = spr(glowTex('#ffffff', 'rgba(255,240,210,.35)'), 34);
+const glare = spr(glowTex('rgba(255,248,230,.55)', 'rgba(255,200,140,.08)'), 220);
+function rayTex() { // starburst streaks
+  const c = document.createElement('canvas'); c.width = c.height = 512; const x = c.getContext('2d');
+  x.translate(256, 256); x.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 16; i++) {
+    x.rotate(Math.PI / 8); const len = i % 2 ? 150 : 250, g = x.createLinearGradient(0, 0, len, 0);
+    g.addColorStop(0, 'rgba(255,245,225,.55)'); g.addColorStop(1, 'rgba(255,220,170,0)');
+    x.fillStyle = g; x.beginPath(); x.moveTo(0, -2.2); x.lineTo(len, 0); x.lineTo(0, 2.2); x.fill();
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const burst = spr(rayTex(), 120);
+function ringTex(r, w, a, hue) {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d');
+  const g = x.createRadialGradient(128, 128, Math.max(0, r - w), 128, 128, r + w);
+  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(.5, `hsla(${hue},90%,70%,${a})`); g.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 256, 256); return new THREE.CanvasTexture(c);
+}
+const flare = new Lensflare();
+flare.addElement(new LensflareElement(ringTex(20, 20, .9, 45), 160, 0, new THREE.Color(1, .95, .85)));
+[[.25, 60, 200], [.4, 30, 120], [.55, 90, 30], [.7, 50, 280], [.9, 140, 190], [1.1, 40, 50]].forEach(([d, sz, h]) => flare.addElement(new LensflareElement(ringTex(60, 34, .18, h), sz, d)));
+scene.add(flare);
 const light = new THREE.DirectionalLight(0xffffff, 3.2); scene.add(light);
 scene.add(new THREE.AmbientLight(0x223344, 0.04));
 const moon = new THREE.Mesh(new THREE.SphereGeometry(0.273, 64, 32), new THREE.MeshLambertMaterial({ color: 0xbbbbbb }));
@@ -205,7 +286,7 @@ const slerpV = (a, b, k) => { qa.setFromUnitVectors(a, b); qb.identity().slerp(q
 let skyFrom = null, skyK = 1;
 function applySky(st) {
   sunDir.copy(st.sun);
-  sun.position.copy(st.sun).multiplyScalar(300); glare.position.copy(sun.position);
+  sun.position.copy(st.sun).multiplyScalar(300); glare.position.copy(sun.position); burst.position.copy(sun.position); flare.position.copy(sun.position);
   light.position.copy(st.sun).multiplyScalar(10);
   moon.position.copy(st.moon).multiplyScalar(60.3);
   planets.forEach((p, i) => p.s.position.copy(st.pl[i]).multiplyScalar(350));
@@ -357,18 +438,17 @@ $('sfile').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   toast('단축어 파일을 읽는 중…');
   const text = await f.text();
-  const re = /(-?\d+(?:[.,]\d+)?)\s*\|\s*(-?\d+(?:[.,]\d+)?)\s*\|\s*([^|\n]*?)\s*\|\s*([A-Za-z0-9+/=\r\n]{40,})/g;
   const have = new Set(photos.map(p => `${p.lat.toFixed(5)},${p.lon.toFixed(5)},${p.utc}`));
-  let m, ok = [], bad = 0;
-  while ((m = re.exec(text))) {
-    const lat = parseFloat(m[1].replace(',', '.')), lon = parseFloat(m[2].replace(',', '.'));
-    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) { bad++; continue; }
-    const iso = m[3].trim(), t = Date.parse(iso);
-    const om = iso.match(/([+-])(\d\d):?(\d\d)$/);
-    const off = om ? (om[1] === '-' ? -1 : 1) * (+om[2] * 60 + +om[3]) : (/Z$/.test(iso) ? 0 : Math.round(lon / 15) * 60);
-    const utc = isFinite(t) ? t : 0;
+  let ok = [], bad = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const f = line.split('|').map(x => x.trim());
+    if (f.length < 4) { if (line.trim()) bad++; continue; }
+    const lat = parseFloat(f[0].replace(',', '.')), lon = parseFloat(f[1].replace(',', '.')), iso = f[2], b64 = f[3].replace(/\s+/g, '');
+    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0) || b64.length < 40 || !/^[A-Za-z0-9+/=]+$/.test(b64)) { bad++; continue; }
+    const t = Date.parse(iso), utc = isFinite(t) ? t : 0;
+    const off = Math.round(lon / 15) * 60; // the Shortcuts date carries the phone's zone, not the place's, so estimate local time from longitude
     const key = `${lat.toFixed(5)},${lon.toFixed(5)},${utc}`; if (have.has(key)) continue; have.add(key);
-    ok.push({ id: 'sc-' + utc + '-' + ok.length, lat, lon, utc, off, name: iso ? '사진첩 ' + iso.slice(0, 10) : '사진첩 사진', thumb: 'data:image/jpeg;base64,' + m[4].replace(/\s+/g, '') });
+    ok.push({ id: 'sc-' + utc + '-' + ok.length, lat, lon, utc, off, name: iso ? '사진첩 ' + iso.slice(0, 10) : '사진첩 사진', thumb: 'data:image/jpeg;base64,' + b64 });
   }
   if (!ok.length) { toast(`가져올 사진을 찾지 못했어요. 단축어의 <b>텍스트</b> 단계가 위도|경도|날짜|Base64 순서인지 확인해 주세요.${bad ? ` 위치 없는 항목 ${bad}개는 건너뛰었어요.` : ''}`, 0); return; }
   photos = photos.filter(p => !p.sample).concat(ok).sort((a, b) => a.utc - b.utc);
@@ -762,7 +842,7 @@ function updateGlass() {
 // ---------- globe interaction ----------
 {
   let down = null, lastTap = 0;
-  canvas.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; if (flight) { flight = null; controls.enabled = true; } });
+  canvas.addEventListener('pointerdown', e => { down = e.isPrimary ? { x: e.clientX, y: e.clientY, t: performance.now() } : null; });
   canvas.addEventListener('pointerup', e => {
     if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 8 || performance.now() - down.t > 450) return;
     const hit = clusters.slice().reverse().find(c => Math.hypot(c.x - e.clientX, c.y - e.clientY) < 32);
@@ -796,6 +876,20 @@ function place(el, obj) {
   if (vis) el.style.transform = `translate(${x}px,${y}px) translate(-50%,-160%)`;
 }
 
+const placeLabel = (el, obj, show) => { if (!show) { el.style.display = 'none'; return; } place(el, obj); };
+let space = null;
+function bindSpaceUI() {
+  const map = { iss: 'tIss', sats: 'tSats', aurora: 'tAur', clouds: 'tCloud' };
+  for (const [k, id] of Object.entries(map)) {
+    const b = $(id); b.setAttribute('aria-pressed', space.state[k]);
+    b.onclick = () => { const on = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', on); space.set(k, on); if (k === 'sats' && on) toast('인공위성 궤도 정보를 받는 중이에요. 수천 개라 몇 초 걸릴 수 있어요.', 3000); };
+  }
+  setInterval(() => {
+    const i = space.info;
+    $('spaceInfo').textContent = [i.iss, i.sats ? `위성 ${i.sats.toLocaleString()}개` : '', i.aurora ? '오로라 예보 ' + new Date(i.aurora).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' }) + ' 기준' : '', i.clouds ? '실시간 구름 적용' : ''].filter(Boolean).join(' · ') + (photoTime ? ' (사진 시각을 보는 중이라 실시간 정보는 숨김)' : '');
+  }, 2000);
+}
+
 // ---------- loop ----------
 function resize() {
   const w = innerWidth, h = innerHeight;
@@ -815,12 +909,21 @@ function frame(now) {
   flyFrame(dt);
   const dist = camera.position.length();
   const alt = dist - 1;
-  controls.rotateSpeed = Math.max(0.00004, alt * 0.42);
   camera.near = Math.max(alt * 0.25, 2e-6); camera.far = 1200; camera.updateProjectionMatrix();
   cloudMat.uniforms.cfade.value = THREE.MathUtils.smoothstep(alt, 0.08, 0.5);
   const lvl = tiles.update(now, innerHeight);
   $('attr').style.display = lvl ? '' : 'none';
-  if (controls.enabled) controls.update();
+  nav.frame(dt);
+  { // sunrise-over-the-limb burst
+    const toSun = sun.position.clone().sub(camera.position).normalize(), toC = camera.position.clone().negate().normalize();
+    const a = Math.acos(Math.min(1, toSun.dot(toC))), er = Math.asin(Math.min(1, 1 / camera.position.length()));
+    const g = a < er ? 0 : 0.35 + 1.4 * Math.exp(-(((a - er) / 0.06) ** 2));
+    burst.material.opacity = g; burst.scale.setScalar(110 + 140 * Math.exp(-(((a - er) / 0.06) ** 2)));
+    burst.material.rotation += dt * 0.02;
+    const fwd = camera.getWorldDirection(new THREE.Vector3());
+    flare.visible = toSun.dot(fwd) > Math.cos((camera.fov * camera.aspect > camera.fov ? camera.fov * camera.aspect : camera.fov) * D2R * 0.6) && a > er;
+  }
+  space?.frame(dt, now, placeLabel, !photoTime);
   cloudOff.value = (cloudOff.value + dt * 0.00012) % 1;
   updatePins();
   planets.forEach(p => place(p.el, p.s)); place(moonLbl, moon); place(sunLbl, sun);
@@ -843,7 +946,9 @@ function frame(now) {
   const [day, night, mt, sp, nm, cl] = await Promise.all([tex('tex/day.jpg'), tex('tex/night.jpg'), tex('tex/moon.jpg'), tex('tex/spec.jpg', false), tex('tex/normal.jpg', false), tex('tex/clouds.jpg', false)]);
   const U = earthMat.uniforms;
   if (day) U.day.value = day; if (night) U.night.value = night; if (sp) U.spec.value = sp; if (nm) U.nrm.value = nm;
-  if (cl) { U.clouds.value = cl; cloudMat.uniforms.clouds.value = cl; }
+  if (cl && !cloudU.live.value) cloudU.tex.value = cl;
+  space = createSpace({ scene, camera, sunDir, cloudUniforms: cloudU, mkLabel });
+  bindSpaceUI();
   if (mt) { moon.material.map = mt; moon.material.color.set(0xffffff); moon.material.needsUpdate = true; }
   $('load').style.opacity = 0;
   if (!photos.some(p => !p.sample)) toast('지금 보이는 핀 6개는 <b>샘플</b>이에요. 핀을 누르면 그 사진을 찍은 순간의 햇빛으로 지구가 바뀌어요. 아래 <b>+</b>로 내 사진을 올려 보세요.', 9000);
