@@ -50,7 +50,8 @@ button:active,.ib:active,label.wide:active{transform:scale(.94)}
 .chip{font-size:14px;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.12)}
 .chip.none{color:var(--dim);background:none;padding-left:0}
 #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(76px,1fr));gap:3px;border-radius:14px;overflow:hidden}
-#grid button{aspect-ratio:1;background:#222 center/cover no-repeat}
+#grid button{aspect-ratio:1;background:#222;padding:0;overflow:hidden}
+#grid img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
 .wide{width:100%;min-height:48px;border-radius:14px;background:rgba(255,255,255,.1);margin-top:10px;font-size:15px;display:flex;align-items:center;justify-content:center;gap:8px}
 .wide.danger{color:#ff8a80}
 .fine{font-size:12px;color:var(--dim);margin-top:16px;line-height:1.5;-webkit-user-select:text;user-select:text}
@@ -72,6 +73,7 @@ label.wide{position:relative;cursor:pointer}
 #card .nav button{width:40px;height:44px;display:grid;place-items:center;border-radius:12px}
 #labels .lbl{position:fixed;left:0;top:0;font-size:12px;color:rgba(230,236,245,.85);pointer-events:none;white-space:nowrap;text-shadow:0 0 4px #000}
 #attr{position:fixed;left:16px;top:calc(env(safe-area-inset-top) + 64px);font-size:10px;color:rgba(255,255,255,.6);text-shadow:0 0 3px #000;pointer-events:none}
+[hidden]{display:none!important}
 #load{position:fixed;inset:0;display:grid;place-items:center;color:var(--dim);font-size:14px;pointer-events:none;transition:opacity .6s}
 #viewer{position:fixed;inset:0;background:#000;display:none;z-index:10;touch-action:none;overflow:hidden}
 #viewer.on{display:block}
@@ -127,6 +129,7 @@ label.wide{position:relative;cursor:pointer}
     <h3>가본 나라</h3><div id="chips"><span class="chip none">아직 없어요</span></div>
     <h3>사진</h3><div id="grid"></div>
     <button class="wide" id="replay"><span data-i="play"></span>여행 경로 처음부터 재생</button>
+    <button class="wide" id="fullq" hidden><span data-i="sparkles"></span>고화질 모드로 다시 열기</button>
     <button class="wide danger" id="clear"><span data-i="trash-2"></span>내 사진 모두 지우기</button>
     <p class="fine">지구 낮·밤 사진: NASA Blue Marble, Black Marble · 은하수: Solar System Scope(CC BY 4.0) · 구름·달: three.js 예제 텍스처 · 국경: Natural Earth · 유리 효과: liquidGL(MIT) 셰이더를 응용 · 움직임: Motion(MIT) · 아이콘: Lucide(ISC) · EXIF: exifr(MIT) · 위성 궤도: CelesTrak + satellite.js(MIT) · 오로라: NOAA SWPC OVATION · 실시간 구름: live-cloud-maps(CC0, EUMETSAT·NOAA 영상 기반) · 확대 시 위성 사진: Esri World Imagery(Esri, Maxar, Earthstar Geographics), 대체 EOX Sentinel-2 cloudless(contains modified Copernicus Sentinel data). 확대해서 볼 때는 보고 있는 지역의 지도 조각을 그 서비스에서 받아 오므로, 어느 지역을 보는지는 그 서비스에 전달돼요. 사진 자체는 폰 밖으로 나가지 않아요. 라이선스 전문은 <a href="LICENSES.txt">LICENSES.txt</a>. 해와 달, 행성 위치는 근사식으로 계산해 실제와 조금 다를 수 있어요.</p>
   </div>

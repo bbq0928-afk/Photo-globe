@@ -13,6 +13,7 @@ const spring = (from, to, onUpdate, opts = {}) => M.animate(from, to, { type: 's
 const ICONS = {
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
   pause: '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
+  sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
   plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   'chevron-left': '<path d="m15 18-6-6 6-6"/>',
@@ -67,8 +68,22 @@ function planetPos(k, n) {
 
 // ---------- renderer & globe ----------
 const canvas = $('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false });
-const DPR = Math.min(devicePixelRatio || 1, 3);
+// Phones get a lighter memory budget. If the last launch never got past its first seconds
+// (Safari kills the tab when it runs out of memory), open in safe mode with low-res textures.
+const MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+const LS = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} } };
+const QS = new URLSearchParams(location.search);
+if (QS.has('full')) LS.set('pg-safe', null);
+const CRASHED = LS.get('pg-boot') === '1' && !QS.has('full');
+if (CRASHED || QS.has('safe')) LS.set('pg-safe', '1');
+const SAFE = LS.get('pg-safe') === '1';
+LS.set('pg-boot', '1');
+setTimeout(() => LS.set('pg-boot', null), 10000);
+// leaving on purpose (switching apps, closing the tab) is not a crash
+addEventListener('pagehide', () => LS.set('pg-boot', null));
+document.addEventListener('visibilitychange', () => { if (document.hidden) LS.set('pg-boot', null); });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' });
+const DPR = Math.min(devicePixelRatio || 1, SAFE ? 1.5 : MOBILE ? 2 : 3);
 renderer.setPixelRatio(DPR);
 renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.3;
 const scene = new THREE.Scene();
@@ -225,8 +240,12 @@ const haptic = (() => {
 THREE.DefaultLoadingManager.onProgress = (u, a, b) => { const el = $('load'); if (el && el.style.opacity !== '0') el.textContent = `지구를 불러오는 중 ${Math.round(a / b * 100)}%`; };
 const loader = new THREE.TextureLoader();
 const aniso = renderer.capabilities.getMaxAnisotropy();
-const tex = (url, srgb = true) => new Promise(res => loader.load(url, t => {
-  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.anisotropy = aniso; t.wrapS = THREE.RepeatWrapping; res(t);
+// After the GPU has the pixels, let go of the decoded image so the tab doesn't hold every texture twice.
+const freeAfterUpload = t => { if (!MOBILE) return; t.onUpdate = () => { const im = t.image; if (im && im.width) t.image = { width: im.width, height: im.height }; t.onUpdate = null; }; };
+const tex = (url, srgb = true, red = false) => new Promise(res => loader.load(url, t => {
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.anisotropy = aniso; t.wrapS = THREE.RepeatWrapping;
+  if (red) t.format = THREE.RedFormat; // grayscale maps: 1 byte per texel instead of 4
+  freeAfterUpload(t); res(t);
 }, undefined, () => res(null)));
 const px1 = rgba => { const t = new THREE.DataTexture(new Uint8Array(rgba), 1, 1); t.needsUpdate = true; return t; };
 
@@ -306,7 +325,26 @@ scene.add(new THREE.Mesh(new THREE.SphereGeometry(1.04, 128, 64), new THREE.Shad
 // 8K Milky Way (Solar System Scope, CC BY 4.0, from ESO/NASA data); low-res cube map shows first
 scene.background = new THREE.CubeTextureLoader().setPath('tex/sky/').load(['px.jpg', 'nx.jpg', 'py.jpg', 'ny.jpg', 'pz.jpg', 'nz.jpg'], t => { t.colorSpace = THREE.SRGBColorSpace; });
 scene.backgroundIntensity = 0.8;
-new THREE.TextureLoader().load('tex/sky8k.jpg', t => { t.mapping = THREE.EquirectangularReflectionMapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; scene.background = t; scene.backgroundIntensity = 1.05; });
+// Drawn on our own sphere: three.js would convert an equirect scene.background into a cube render
+// target of 6 x 4096² faces with mipmaps (~0.5 GB of GPU memory), which crashed iPhone Safari.
+// The sky is always magnified on screen, so it needs no mipmaps either.
+const skyMat = new THREE.ShaderMaterial({ toneMapped: false, // three.js never tone-maps an sRGB background either
+  uniforms: { map: { value: null }, gain: { value: 1.05 } }, depthTest: false, depthWrite: false, side: THREE.BackSide,
+  vertexShader: `varying vec3 vD; void main(){ vD = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); gl_Position.z = gl_Position.w * 0.99999; }`,
+  fragmentShader: `uniform sampler2D map; uniform float gain; varying vec3 vD;
+    void main(){ vec3 d = normalize(vD); vec2 uv = vec2(atan(d.z, d.x) * 0.15915494 + 0.5, asin(clamp(d.y, -1., 1.)) * 0.31830989 + 0.5);
+      gl_FragColor = vec4(texture2D(map, uv).rgb * gain, 1.);
+      #include <colorspace_fragment>
+    }`
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(500, 64, 32), skyMat);
+sky.renderOrder = -1000; sky.frustumCulled = false; sky.visible = false; sky.onBeforeRender = () => sky.position.copy(camera.position);
+scene.add(sky);
+new THREE.TextureLoader().load(SAFE ? 'tex/sky4k.jpg' : 'tex/sky8k.jpg', t => {
+  t.colorSpace = THREE.SRGBColorSpace; t.generateMipmaps = false; t.minFilter = THREE.LinearFilter; t.wrapS = THREE.RepeatWrapping;
+  freeAfterUpload(t); skyMat.uniforms.map.value = t; sky.visible = true;
+  const cube = scene.background; scene.background = null; setTimeout(() => cube?.dispose?.(), 500);
+});
 
 function glowTex(inner, outer) {
   const c = document.createElement('canvas'); c.width = c.height = 256;
@@ -342,7 +380,7 @@ const planets = Object.keys(EL).filter(k => k !== 'E').map(k => ({ k, s: spr(glo
 const moonLbl = mkLabel('달'), sunLbl = mkLabel('태양');
 
 if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat });
-const tiles = createTiles({ scene, camera, renderer, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
+const tiles = createTiles({ scene, camera, renderer, maxCache: SAFE ? 40 : MOBILE ? 80 : 160, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
 
 // ---------- time ----------
 let offsetMs = 0, timeAnim = null, photoTime = null; // photoTime: the photo whose moment is shown
@@ -570,14 +608,14 @@ function tagCountries() {
   paintVisited();
 }
 function paintVisited() {
-  const W = 4096, H = 2048, cv = visitTex.image;
+  const W = MOBILE ? 2048 : 4096, H = W / 2, cv = visitTex.image;
   cv.width = W; cv.height = H;
   const x = cv.getContext('2d'); x.clearRect(0, 0, W, H);
   const mineOnly = photos.some(p => !p.sample);
   const seen = new Set(photos.filter(p => (mineOnly ? !p.sample : true) && p.cref).map(p => p.cref));
   const path = c => { x.beginPath(); for (const poly of c.p) for (const r of poly) { for (let i = 0; i < r.length; i += 2) { const X = (r[i] + 180) / 360 * W, Y = (90 - r[i + 1]) / 180 * H; i ? x.lineTo(X, Y) : x.moveTo(X, Y); } x.closePath(); } };
   for (const c of seen) { path(c); x.fillStyle = '#f00'; x.fill('evenodd'); }
-  x.globalCompositeOperation = 'lighter'; x.lineWidth = 4; x.strokeStyle = '#0f0';
+  x.globalCompositeOperation = 'lighter'; x.lineWidth = W / 1024; x.strokeStyle = '#0f0';
   for (const c of seen) { path(c); x.stroke(); }
   x.globalCompositeOperation = 'source-over';
   visitTex.colorSpace = THREE.NoColorSpace; visitTex.needsUpdate = true;
@@ -591,7 +629,7 @@ function refreshUI() {
   $('sum').textContent = mine.length ? `내 사진 ${mine.length}장` : `샘플 핀 ${photos.length}개`;
   $('sub').textContent = `${mine.length ? '' : '샘플 · '}가본 나라 ${names.length}개국${countries ? '' : ' (계산 중)'}`;
   $('chips').innerHTML = names.length ? names.map(n => `<span class="chip">${esc(n)}</span>`).join('') : '<span class="chip none">아직 없어요</span>';
-  $('grid').innerHTML = photos.map((p, i) => `<button data-k="${i}" aria-label="${esc(p.name)}" style="background-image:url('${p.thumb}')"></button>`).join('');
+  $('grid').innerHTML = photos.map((p, i) => `<button data-k="${i}" aria-label="${esc(p.name)}"><img src="${p.thumb}" alt="" loading="lazy" decoding="async"></button>`).join('');
   $('help').style.display = mine.length >= 3 ? 'none' : '';
   pinCache.forEach(t => t.dispose()); pinCache.clear();
 }
@@ -907,7 +945,8 @@ function updatePins() {
 }
 
 // ---------- liquid glass (shader adapted from liquidGL by NaughtyDuk, MIT) ----------
-let fbTex = null, glassOK = true;
+let fbTex = null, glassOK = !SAFE;
+if (SAFE) document.body.classList.add('cssglass');
 const glassEls = ['top', 'compass', 'toast', 'card', 'sheet'].map(id => $(id));
 const glassMat = () => new THREE.ShaderMaterial({
   transparent: true, depthTest: false, depthWrite: false, toneMapped: false, side: THREE.DoubleSide,
@@ -1055,13 +1094,19 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 
+const TEX = SAFE ? 'tex/lo/' : 'tex/';
+if (SAFE) { const b = $('fullq'); b.hidden = false; b.onclick = () => { LS.set('pg-safe', null); location.replace(location.pathname); }; }
+canvas.addEventListener('webglcontextlost', e => {
+  e.preventDefault(); LS.set('pg-safe', '1');
+  const el = $('load'); el.style.opacity = 1; el.style.pointerEvents = 'auto'; el.innerHTML = '그래픽 메모리가 부족해 화면이 멈췄어요.<br><button class="wide" onclick="location.reload()">가벼운 모드로 다시 열기</button>';
+});
 (async () => {
   resize(); setY(sheetRange()); updateClock();
   photos = await restore(); if (!photos.length) photos = samplePhotos();
   photos.sort((a, b) => a.utc - b.utc);
   refreshUI();
   requestAnimationFrame(frame);
-  const [day, night, mt, sp, nm, cl] = await Promise.all([tex('tex/day.jpg'), tex('tex/night.jpg'), tex('tex/moon.jpg'), tex('tex/spec.jpg', false), tex('tex/normal.jpg', false), tex('tex/clouds.jpg', false)]);
+  const [day, night, mt, sp, nm, cl] = await Promise.all([tex(TEX + 'day.jpg'), tex(TEX + 'night.jpg'), tex('tex/moon.jpg'), tex('tex/spec.jpg', false, true), tex('tex/normal.jpg', false), tex(TEX + 'clouds.jpg', false, true)]);
   const U = earthMat.uniforms;
   if (day) U.day.value = day; if (night) U.night.value = night; if (sp) U.spec.value = sp; if (nm) U.nrm.value = nm;
   if (cl && !cloudU.live.value) cloudU.tex.value = cl;
@@ -1069,6 +1114,7 @@ function frame(now) {
   bindSpaceUI();
   if (mt) { moon.material.map = mt; moon.material.color.set(0xffffff); moon.material.needsUpdate = true; }
   $('load').style.opacity = 0;
-  if (!photos.some(p => !p.sample)) toast('지금 보이는 핀 6개는 <b>샘플</b>이에요. 핀을 누르면 그 사진을 찍은 순간의 햇빛으로 지구가 바뀌어요. 아래 <b>+</b>로 내 사진을 올려 보세요.', 9000);
+  if (SAFE) toast('지난번에 화면이 갑자기 닫혀서 <b>가벼운 모드</b>로 열었어요. 더보기 맨 아래에서 고화질로 되돌릴 수 있어요.', 7000);
+  else if (!photos.some(p => !p.sample)) toast('지금 보이는 핀 6개는 <b>샘플</b>이에요. 핀을 누르면 그 사진을 찍은 순간의 햇빛으로 지구가 바뀌어요. 아래 <b>+</b>로 내 사진을 올려 보세요.', 9000);
   loadCountries();
 })();

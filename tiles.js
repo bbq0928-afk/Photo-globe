@@ -13,7 +13,7 @@ const tileLat = (y, z) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 2 ** z))) /
 const lon2x = (lon, z) => (lon + 180) / 360 * 2 ** z;
 const lat2y = (lat, z) => { const r = Math.max(-85.05, Math.min(85.05, lat)) * D2R; return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z; };
 
-export function createTiles({ scene, camera, renderer, uniforms }) {
+export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 }) {
   const group = new THREE.Group(); scene.add(group);
   const cache = new Map(); // key -> {mesh, tex, state, used}
   const texLoader = new THREE.TextureLoader(); texLoader.setCrossOrigin('anonymous');
@@ -129,8 +129,8 @@ export function createTiles({ scene, camera, renderer, uniforms }) {
     return z;
   }
   function prune(now) {
-    if (cache.size < 160) return;
-    [...cache.values()].filter(t => !active.has(t.k)).sort((a, b) => a.used - b.used).slice(0, cache.size - 120).forEach(drop);
+    if (cache.size < maxCache) return;
+    [...cache.values()].filter(t => !active.has(t.k)).sort((a, b) => a.used - b.used).slice(0, cache.size - Math.round(maxCache * 0.75)).forEach(drop);
   }
   return { update, get source() { return src; } };
 }
