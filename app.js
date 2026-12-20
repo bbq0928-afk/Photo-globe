@@ -383,7 +383,7 @@ const mkLabel = t => { const e = document.createElement('div'); e.className = 'l
 const planets = Object.keys(EL).filter(k => k !== 'E').map(k => ({ k, s: spr(glowTex('#ffffff', 'rgba(255,230,200,.25)'), 4), el: mkLabel(k) }));
 const moonLbl = mkLabel('달'), sunLbl = mkLabel('태양');
 
-if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat, __pins: () => clusters.map(c => [Math.round(c.x), Math.round(c.y), c.items.length]) });
+if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat, __nav: nav, __pins: () => clusters.map(c => [Math.round(c.hx), Math.round(c.hy), c.items.length]) });
 const tiles = createTiles({ scene, camera, renderer, maxCache: SAFE ? 40 : MOBILE ? 80 : 160, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
 
 // ---------- time ----------
@@ -419,8 +419,8 @@ const fmtLocal = (utc, offMin, opts) => new Intl.DateTimeFormat('ko-KR', { timeZ
 function updateClock() {
   const ms = Date.now() + offsetMs;
   if (photoTime) {
-    $('clockT').textContent = fmtLocal(photoTime.utc, photoTime.off, { year: 'numeric', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    $('clockS').textContent = `촬영 당시의 햇빛 · ${photoTime.country || fmtLL(photoTime.lat, photoTime.lon)} 현지 시각`;
+    $('clockT').textContent = shortWhen(photoTime);
+    $('clockS').textContent = `촬영 순간의 햇빛 · 현지 시각`;
   } else {
     $('clockT').textContent = new Intl.DateTimeFormat('ko-KR', { month: 'long', day: 'numeric', weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(new Date(ms));
     $('clockS').textContent = '지금 이 순간의 낮과 밤';
@@ -697,9 +697,19 @@ function placeCard() {
   const top = sheet.getBoundingClientRect().top;
   c.style.top = (top - c.offsetHeight - 10) + 'px';
 }
+const pYear = p => Number(fmtLocal(p.utc, p.off, { year: 'numeric' }).replace(/\D/g, ''));
+const pDate = (p, numeric) => {
+  const thisYear = pYear(p) === new Date().getFullYear(), wd = fmtLocal(p.utc, p.off, { weekday: 'short' });
+  if (numeric && !thisYear) return fmtLocal(p.utc, p.off, { year: 'numeric', month: 'numeric', day: 'numeric' });
+  return fmtLocal(p.utc, p.off, { ...(thisYear ? {} : { year: 'numeric' }), month: 'long', day: 'numeric' }) + ` (${wd})`;
+};
+const pTime = p => fmtLocal(p.utc, p.off, { hour: 'numeric', minute: '2-digit' });
+const shortWhen = p => `${pDate(p, true)} ${pTime(p)}`;
 function photoLine(p) {
   const when = p.sample && false ? '' : fmtLocal(p.utc, p.off, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-  return { title: p.sample ? p.name + ' (샘플)' : (p.country || fmtLL(p.lat, p.lon)), sub: `${when}${p.sample ? '' : ' · ' + fmtLL(p.lat, p.lon)}` };
+  // title = when (what you remember a photo by), subtitle = where + position in the timeline
+  const i = photos.indexOf(p) + 1, place = p.sample ? p.name + ' (샘플)' : (p.country || fmtLL(p.lat, p.lon));
+  return { title: pDate(p), sub: `${pTime(p)} · ${place} · ${i}/${photos.length}`, when };
 }
 function showCard(p, fly) {
   if (!p) return;
@@ -814,7 +824,7 @@ function renderStrip() {
   strip.innerHTML = [-1, 0, 1].map(d => { const p = photos[(vi + d + photos.length) % photos.length]; return `<figure><img src="${p.url || p.thumb}" alt=""></figure>`; }).join('');
   zs = 1; zx = zy = 0; setVX(0);
   const p = photos[vi], l = photoLine(p);
-  $('vtitle').textContent = l.title; $('vsub').textContent = `${l.sub} · ${vi + 1}/${photos.length}${p.url ? '' : ' · 저장된 작은 사진'}`;
+  $('vtitle').textContent = l.title; $('vsub').textContent = `${l.sub}${p.url ? '' : ' · 저장된 작은 사진'}`;
 }
 const setVX = (x, y = 0, s = 1) => { vx = x; strip.style.transform = `translate(${x - innerWidth}px,${y}px) scale(${s})`; };
 function openViewer(i) {
@@ -878,33 +888,65 @@ const ui = new THREE.Scene(), glassScene = new THREE.Scene();
 const oc = new THREE.OrthographicCamera(0, 1, 0, 1, -10, 10);
 const pinGeo = new THREE.PlaneGeometry(1, 1);
 const pinPool = [], pinCache = new Map();
+// A map pin standing on the ground: glossy photo head with a bevelled rim, a tapered stem whose tip
+// sits exactly on the spot, a soft drop shadow and a contact shadow where it meets the ground.
+const PIN = { W: 192, H: 240, cx: 96, cy: 82, R: 70, tipY: 214 };
 function pinTexture(p, count, sel) {
   const key = p.id + '|' + count + '|' + (sel ? 1 : 0);
   if (pinCache.has(key)) return pinCache.get(key);
-  const S = 192, c = document.createElement('canvas'); c.width = c.height = S;
-  const x = c.getContext('2d'), R = 74, cx = 88, cy = 104;
-  x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 14; x.shadowOffsetY = 4;
-  x.fillStyle = sel ? '#ffb547' : '#fff'; x.beginPath(); x.arc(cx, cy, R, 0, Math.PI * 2); x.fill();
-  x.shadowColor = 'transparent';
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
-  loadImg(p.thumb).then(img => {
-    x.save(); x.beginPath(); x.arc(cx, cy, R - 7, 0, Math.PI * 2); x.clip();
-    const r = Math.max((2 * R) / img.width, (2 * R) / img.height);
-    x.drawImage(img, cx - img.width * r / 2, cy - img.height * r / 2, img.width * r, img.height * r); x.restore();
+  const { W, H, cx, cy, R, tipY } = PIN, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  const rim = sel ? ['#ffd27a', '#f29a1f'] : ['#ffffff', '#d9dde3'];
+  const body = () => { // teardrop: head circle flowing into the stem
+    const a = Math.asin(Math.min(0.999, R * 0.42 / R)); x.beginPath();
+    x.arc(cx, cy, R, Math.PI / 2 + a, Math.PI / 2 - a);
+    x.quadraticCurveTo(cx + R * 0.16, cy + R + 18, cx + 4, tipY - 6); x.quadraticCurveTo(cx, tipY + 1, cx - 4, tipY - 6);
+    x.quadraticCurveTo(cx - R * 0.16, cy + R + 18, cx + Math.cos(Math.PI / 2 + a) * R, cy + Math.sin(Math.PI / 2 + a) * R); x.closePath();
+  };
+  const draw = img => {
+    x.clearRect(0, 0, W, H);
+    // contact shadow on the ground
+    x.save(); x.translate(cx, tipY); x.scale(1, 0.34);
+    let g = x.createRadialGradient(0, 0, 0, 0, 0, 30); g.addColorStop(0, 'rgba(0,0,0,.55)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    x.fillStyle = g; x.beginPath(); x.arc(0, 0, 30, 0, Math.PI * 2); x.fill(); x.restore();
+    // body with drop shadow
+    x.save(); x.shadowColor = 'rgba(0,0,0,.5)'; x.shadowBlur = 16; x.shadowOffsetY = 7;
+    g = x.createLinearGradient(0, cy - R, 0, tipY); g.addColorStop(0, rim[0]); g.addColorStop(1, rim[1]);
+    x.fillStyle = g; body(); x.fill(); x.restore();
+    // stem shading: darker on the right so it reads as round
+    x.save(); body(); x.clip(); g = x.createLinearGradient(cx - 14, 0, cx + 14, 0); g.addColorStop(0, 'rgba(255,255,255,.25)'); g.addColorStop(1, 'rgba(0,0,0,.18)');
+    x.fillStyle = g; x.fillRect(cx - 20, cy + R * 0.6, 40, tipY); x.restore();
+    // photo, inset with a thin inner shadow
+    const r = R - 8;
+    x.save(); x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2); x.clip();
+    if (img) { const k = Math.max(2 * r / img.width, 2 * r / img.height); x.drawImage(img, cx - img.width * k / 2, cy - img.height * k / 2, img.width * k, img.height * k); }
+    else { x.fillStyle = '#2a2f38'; x.fillRect(cx - r, cy - r, 2 * r, 2 * r); }
+    g = x.createRadialGradient(cx, cy, r * 0.75, cx, cy, r); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,.35)'); x.fillStyle = g; x.fillRect(cx - r, cy - r, 2 * r, 2 * r);
+    // glossy highlight across the top like a glass dome
+    g = x.createLinearGradient(0, cy - r, 0, cy + r * 0.1); g.addColorStop(0, 'rgba(255,255,255,.38)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g; x.beginPath(); x.ellipse(cx, cy - r * 0.42, r * 0.82, r * 0.5, 0, 0, Math.PI * 2); x.fill();
+    x.restore();
+    // crisp highlight on the rim's upper edge
+    x.strokeStyle = 'rgba(255,255,255,.9)'; x.lineWidth = 2; x.beginPath(); x.arc(cx, cy, R - 1, Math.PI * 1.15, Math.PI * 1.85); x.stroke();
     if (count > 1) {
       const txt = count > 999 ? '999+' : String(count);
-      x.font = '700 38px -apple-system,sans-serif'; const w = Math.max(52, x.measureText(txt).width + 26);
-      const bx = Math.min(S - w - 4, cx + R * 0.55), by = 6;
-      x.fillStyle = '#ffb547'; x.beginPath(); x.roundRect(bx, by, w, 50, 25); x.fill();
-      x.fillStyle = '#1d1406'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(txt, bx + w / 2, by + 27);
+      x.font = '700 36px -apple-system,sans-serif'; const w = Math.max(50, x.measureText(txt).width + 24);
+      const bx = Math.min(W - w - 3, cx + R * 0.5), by = 3;
+      x.save(); x.shadowColor = 'rgba(0,0,0,.35)'; x.shadowBlur = 6; x.shadowOffsetY = 2;
+      x.fillStyle = '#ffb547'; x.beginPath(); x.roundRect(bx, by, w, 46, 23); x.fill(); x.restore();
+      x.strokeStyle = 'rgba(255,255,255,.95)'; x.lineWidth = 3; x.beginPath(); x.roundRect(bx, by, w, 46, 23); x.stroke();
+      x.fillStyle = '#1d1406'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(txt, bx + w / 2, by + 25);
     }
     t.needsUpdate = true;
-  }).catch(() => {});
-  if (pinCache.size > 300) { const [k, v] = pinCache.entries().next().value; v.dispose(); pinCache.delete(k); }
+  };
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  draw(null);
+  loadImg(p.thumb).then(draw).catch(() => {});
+  if (pinCache.size > 150) { const [k, v] = pinCache.entries().next().value; v.dispose(); pinCache.delete(k); }
   pinCache.set(key, t); return t;
 }
 let clusters = [];
-const tmpV = new THREE.Vector3();
+const tmpV = new THREE.Vector3(), tmpN = new THREE.Vector3();
 function updatePins() {
   const W = innerWidth, H = innerHeight, cam = camera.position, size = 54, gap = 46;
   const vis = [];
@@ -915,25 +957,27 @@ function updatePins() {
     if (v.dot(cam) <= 1 + Math.min(1e-3, (cam.length() - 1) * 0.05)) continue;
     tmpV.copy(v).project(camera);
     if (tmpV.z > 1 || tmpV.z < -1) continue;
-    vis.push({ p, x: (tmpV.x + 1) / 2 * W, y: (1 - tmpV.y) / 2 * H });
+    const face = v.dot(tmpN.copy(cam).sub(v).normalize()); // 1 = seen from straight above, 0 = on the horizon
+    vis.push({ p, face, x: (tmpV.x + 1) / 2 * W, y: (1 - tmpV.y) / 2 * H });
   }
   const alt = Math.max(1e-5, cam.length() - 1), upp = 2 * alt * Math.tan(camera.fov * D2R / 2) / H;
   const cell = 2 ** Math.ceil(Math.log2(Math.max(1e-6, gap * upp * R2D))); // degrees; only changes at zoom steps
   const groups = new Map();
   for (const o of vis) {
     const k = Math.floor(o.p.lat / cell) + ':' + Math.floor(o.p.lon / cell);
-    let g = groups.get(k); if (!g) groups.set(k, g = { x: 0, y: 0, items: [], rep: null });
-    g.x += o.x; g.y += o.y; g.items.push(o.p);
+    let g = groups.get(k); if (!g) groups.set(k, g = { x: 0, y: 0, face: 0, items: [], rep: null });
+    g.x += o.x; g.y += o.y; g.face += o.face; g.items.push(o.p);
     if (!g.rep || o.p === current || (g.rep !== current && o.p.utc > g.rep.utc)) g.rep = o.p;
   }
   const keys = [...groups.keys()].sort();
-  let cl = keys.map(k => { const g = groups.get(k); return { x: g.x / g.items.length, y: g.y / g.items.length, rep: g.rep, items: g.items }; });
+  let cl = keys.map(k => { const g = groups.get(k); return { x: g.x / g.items.length, y: g.y / g.items.length, face: g.face / g.items.length, rep: g.rep, items: g.items }; });
   // neighbouring cells can still land on top of each other: fold those together (order is fixed, so it does not flicker)
   for (let i = 0; i < cl.length; i++) for (let j = i + 1; j < cl.length; j++) {
     const A = cl[i], B = cl[j]; if (!B || Math.hypot(A.x - B.x, A.y - B.y) > gap) continue;
     const n = A.items.length + B.items.length;
     A.x = (A.x * A.items.length + B.x * B.items.length) / n; A.y = (A.y * A.items.length + B.y * B.items.length) / n;
     if (B.rep === current || (A.rep !== current && B.rep.utc > A.rep.utc)) A.rep = B.rep;
+    A.face = (A.face * A.items.length + B.face * B.items.length) / n;
     A.items = A.items.concat(B.items); cl.splice(j, 1); j = i;
   }
   clusters = cl.sort((a, b) => a.y - b.y);
@@ -944,8 +988,12 @@ function updatePins() {
     const sel = c.items.includes(current);
     m.material.map = pinTexture(c.rep, c.items.length, sel); m.material.needsUpdate = m.material.map !== m.userData.map; m.userData.map = m.material.map;
     const pop = pinPop && c.items.includes(pinPop.p) ? Math.max(0, 1 - (performance.now() - pinPop.t) / 260) : 0;
-    const s = size * (sel ? 1.2 : 1) * (1 + 0.18 * Math.sin(pop * Math.PI)) * 192 / 148;
-    m.position.set(c.x + s * (96 - 88) / 192, c.y - s * (104 - 96) / 192, 0); m.scale.set(s, -s, 1);
+    // pins near the limb shrink and fade a little, so they sit on a sphere instead of a sticker sheet
+    const depth = 0.72 + 0.28 * Math.sqrt(Math.max(0, c.face));
+    const k = size / (2 * PIN.R) * (sel ? 1.18 : 1) * (1 + 0.18 * Math.sin(pop * Math.PI)) * depth; // css px per canvas px
+    m.position.set(c.x, c.y - (PIN.tipY - PIN.H / 2) * k, 0); m.scale.set(PIN.W * k, -PIN.H * k, 1);
+    m.material.opacity = Math.min(1, 0.35 + c.face * 4);
+    c.hx = c.x; c.hy = c.y - (PIN.tipY - PIN.cy) * k; c.hr = PIN.R * k; // head, for tapping
     m.renderOrder = sel ? 2 : 1;
   });
   for (let i = clusters.length; i < pinPool.length; i++) pinPool[i].visible = false;
@@ -1016,7 +1064,7 @@ function updateGlass() {
 
 // ---------- globe taps ----------
 nav.onPinTap = (x, y) => {
-  const hit = clusters.slice().reverse().find(c => Math.hypot(c.x - x, c.y - y) < 34);
+  const hit = clusters.slice().reverse().find(c => Math.hypot(c.hx - x, c.hy - y) < c.hr + 8 || Math.hypot(c.x - x, c.y - y) < 14);
   if (!hit) return false;
   haptic(); pinPop = { p: hit.rep, t: performance.now() };
   const spread = Math.max(...hit.items.map(p => ll2v(p.lat, p.lon).angleTo(ll2v(hit.rep.lat, hit.rep.lon))));
