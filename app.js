@@ -379,7 +379,7 @@ const mkLabel = t => { const e = document.createElement('div'); e.className = 'l
 const planets = Object.keys(EL).filter(k => k !== 'E').map(k => ({ k, s: spr(glowTex('#ffffff', 'rgba(255,230,200,.25)'), 4), el: mkLabel(k) }));
 const moonLbl = mkLabel('달'), sunLbl = mkLabel('태양');
 
-if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat });
+if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat, __pins: () => clusters.map(c => [Math.round(c.x), Math.round(c.y), c.items.length]) });
 const tiles = createTiles({ scene, camera, renderer, maxCache: SAFE ? 40 : MOBILE ? 80 : 160, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
 
 // ---------- time ----------
@@ -906,8 +906,11 @@ function updatePins() {
   const vis = [];
   for (const p of photos) {
     const v = p._v || (p._v = ll2v(p.lat, p.lon));
-    if (v.dot(cam) < 1.001) continue; // behind the horizon
+    // behind the horizon? A point on the unit sphere is visible when v·cam > 1. (A fixed margin like 1.001
+    // hid every pin once the camera came lower than ~6 km, because then even the spot right below is < 1.001.)
+    if (v.dot(cam) <= 1 + Math.min(1e-3, (cam.length() - 1) * 0.05)) continue;
     tmpV.copy(v).project(camera);
+    if (tmpV.z > 1 || tmpV.z < -1) continue;
     vis.push({ p, x: (tmpV.x + 1) / 2 * W, y: (1 - tmpV.y) / 2 * H });
   }
   const alt = Math.max(1e-5, cam.length() - 1), upp = 2 * alt * Math.tan(camera.fov * D2R / 2) / H;
