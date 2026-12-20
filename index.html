@@ -2,13 +2,17 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>내 사진 지구</title>
 <meta name="claude:search" content="사진의 GPS 위치를 우주에 떠 있는 실사 3D 지구 위에 썸네일 핀으로 띄워 주는 웹앱입니다. 손가락으로 지구를 돌리고 확대하며 찍은 장소를 보고, 사진을 누르면 찍은 그 시각의 햇빛으로 지구가 바뀝니다. 날짜순 여행 경로 재생, 사진 묶음 핀, 가본 나라 칠하기가 있고 화면은 유리 질감 UI입니다. 사진 지도, 지구본 여행 기록 앱과 비슷합니다.">
 <style>
 :root{color-scheme:dark;--ink:#f4f7fb;--dim:rgba(235,240,248,.66);--acc:#ffb547;--r:26px}
 *{box-sizing:border-box;min-width:0}
 html,body{margin:0;height:100%;background:#000;color:var(--ink);font:16px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Apple SD Gothic Neo","Noto Sans KR",system-ui,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-font-smoothing:antialiased}
+/* Safari ignores user-scalable=no, so a pinch or double tap on the sheet or card zoomed the whole page.
+   touch-action none everywhere except the sheet's own vertical scroll stops that. */
+html,body,#sheet,#card,#top,#compass,#toast{touch-action:none}
+#more{touch-action:pan-y}
 canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
 button:focus-visible,label:focus-within{outline:2px solid var(--acc);outline-offset:2px}

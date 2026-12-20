@@ -3,6 +3,10 @@ import { createTiles } from './tiles.js';
 import { createSpace } from './space.js';
 
 const $ = id => document.getElementById(id);
+// iOS Safari page zoom (pinch / double tap outside the globe) blows the whole UI up; block it.
+for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(ev, e => e.preventDefault(), { passive: false });
+document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
+document.addEventListener('touchmove', e => { if (e.touches.length > 1 || (typeof e.scale === 'number' && e.scale !== 1)) e.preventDefault(); }, { passive: false });
 const D2R = Math.PI / 180, R2D = 180 / Math.PI;
 const norm = a => ((a % 360) + 360) % 360;
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
