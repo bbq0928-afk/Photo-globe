@@ -19,13 +19,14 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
   const texLoader = new THREE.TextureLoader(); texLoader.setCrossOrigin('anonymous');
   const aniso = renderer.capabilities.getMaxAnisotropy();
   let src = 0, fails = 0, oks = 0;
+  const zoomU = { value: 0 }; // continuous tile zoom level, drives how the night side is drawn
 
   const mat = tex => new THREE.ShaderMaterial({
-    uniforms: { map: { value: tex }, night: uniforms.night, sun: uniforms.sun, fade: { value: 0 } },
+    uniforms: { map: { value: tex }, night: uniforms.night, sun: uniforms.sun, fade: { value: 0 }, zl: zoomU },
     transparent: true, depthTest: false, depthWrite: false,
     vertexShader: `attribute vec2 uv1; varying vec2 vUv; varying vec2 vG; varying vec3 vN; varying vec3 vW;
       void main(){ vUv = uv; vG = uv1; vN = normalize(position); vec4 w = modelMatrix * vec4(position, 1.); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
-    fragmentShader: `uniform sampler2D map, night; uniform vec3 sun; uniform float fade;
+    fragmentShader: `uniform sampler2D map, night; uniform vec3 sun; uniform float fade, zl;
       varying vec2 vUv; varying vec2 vG; varying vec3 vN; varying vec3 vW;
       void main(){
         if (dot(normalize(vW), cameraPosition) < 1.0) discard; // beyond the horizon
@@ -33,9 +34,15 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
         float d = dot(N, L), lit = smoothstep(-0.06, 0.10, d);
         vec3 dc = texture2D(map, vUv).rgb;
         vec3 sunCol = mix(vec3(1., 0.72, 0.5), vec3(1., 0.98, 0.95), smoothstep(0., 0.18, d));
-        vec3 dayCol = dc * sunCol * (0.06 + 1.1 * max(d, 0.));
-        vec3 lights = pow(texture2D(night, vG).rgb, vec3(1.6)) * vec3(1.7, 1.25, 0.8) * 2.2;
-        vec3 col = mix(lights + dc * 0.02, dayCol, lit);
+        float close = smoothstep(4.5, 9.5, zl);
+        vec3 dayCol = dc * sunCol * (mix(0.06, 0.6, close) + 1.1 * max(d, 0.));
+        // Night side up close: the city-lights map is only 4K, so at street level it is a smeared
+        // orange blob over a black ground. Fade it out as you zoom in and show the imagery itself
+        // under cool moonlight instead, so the map stays readable at any hour.
+        vec3 lights = pow(texture2D(night, vG).rgb, vec3(1.6)) * vec3(1.7, 1.25, 0.8) * 2.2 * (1. - close);
+        float lum = dot(dc, vec3(0.299, 0.587, 0.114));
+        vec3 moon = mix(vec3(lum), dc, 0.55) * vec3(0.62, 0.72, 0.95) * mix(0.03, 0.75, close);
+        vec3 col = mix(lights + moon, dayCol, lit);
         gl_FragColor = vec4(col, fade);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -108,6 +115,7 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
     const upp = 2 * alt * Math.tan(camera.fov * D2R / 2) / H; // earth radii per css px at nadir
     const max = SOURCES[src].max;
     let z = Math.floor(Math.log2(2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / (320 * upp)));
+    zoomU.value = Math.log2(2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / (320 * upp));
     z = Math.max(2, Math.min(max, z)); level = z;
     const set = new Set();
     // the chosen level around the view centre, plus coarser parents so nothing is ever blank
