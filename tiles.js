@@ -106,7 +106,7 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160,
   function drop(t) { if (t.mesh) { group.remove(t.mesh); t.mesh.geometry.dispose(); t.mesh.material.uniforms.map.value.dispose(); t.mesh.material.dispose(); } cache.delete(t.k); }
   function clear() { [...cache.values()].forEach(drop); }
 
-  let last = 0, active = new Set(), level = 0, prevLog = null, pinned = new Set(), pinnedAt = 0;
+  let last = 0, active = new Set(), level = 0, prevLog = null, skipped = false, pinned = new Set(), pinnedAt = 0;
   const tmp = new THREE.Vector3();
   const zoomFor = (lat, upp, px) => Math.log2(2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / (px * upp));
   const uppFor = (alt, H) => 2 * alt * Math.tan(camera.fov * D2R / 2) / H; // earth radii per css px straight below
@@ -135,13 +135,14 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160,
   }
   function update(now, W, H) {
     const dist = camera.position.length(), alt = dist - 1;
-    let pending = false;
-    for (const k of active) if (cache.get(k)?.state === 'loading') { pending = true; break; }
+    let pending = skipped; // sharper tiles held back during a fast zoom count as still to come
+    for (const k of active) { const t = cache.get(k); if (t?.state === 'loading' || (t?.mesh && t.mesh.material.uniforms.fade.value < 1)) { pending = true; break; } } // not there, or still fading in
     for (const t of cache.values()) if (t.mesh) {
       const on = active.has(t.k), f = t.mesh.material.uniforms.fade;
-      if (on) t.left = 0; else if (!t.left) t.left = now;
-      // the old picture stays until the new one has arrived, so zooming never flashes empty ground
-      const keep = on || (pending && now - t.left < 3000);
+      if (on) t.left = t.idle = 0;
+      else { if (!t.left) t.left = now; if (pending || !t.idle) t.idle = now; } // left: out of use since; idle: nothing left to wait for since
+      // the old picture stays until the new one is fully there, so zooming never shows a blurrier layer in between
+      const keep = on || (now - t.left < 15000 && now - t.idle < 500); // 500: a level that turns out not to exist gets its stand-in a moment later
       f.value = keep ? Math.min(1, f.value + 0.08) : Math.max(0, f.value - 0.05);
       t.mesh.visible = f.value > 0.01;
     }
@@ -159,8 +160,9 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160,
       v.copy(d).project(camera); const m = size * 0.75;
       return Math.abs(v.x) * W / 2 < W / 2 + m && Math.abs(v.y) * H / 2 < H / 2 + m;
     };
+    skipped = false;
     for (const lz of levels(z)) for (const [a, x, y] of around(lz, lat, lon, upp, W, H, sees)) {
-      if (rush && lz > Math.max(2, z - 5) && !cache.has(`${a}/${x}/${y}`)) continue; // passing through: do not download every level
+      if (rush && lz > Math.max(2, z - 5) && !cache.has(`${a}/${x}/${y}`)) { skipped = true; continue; } // passing through: do not download every level
       set.add(best(a, x, y).k);
     }
     active = set;
@@ -170,7 +172,7 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160,
   function prune(now) {
     if (now - pinnedAt > 8000) pinned.clear();
     if (cache.size < maxCache) return;
-    [...cache.values()].filter(t => !active.has(t.k) && !pinned.has(t.k) && !(t.mesh?.visible)).sort((a, b) => a.used - b.used).slice(0, cache.size - Math.round(maxCache * 0.75)).forEach(drop);
+    [...cache.values()].filter(t => !active.has(t.k) && !pinned.has(t.k) && !(t.mesh?.visible && cache.size < maxCache * 1.5)).sort((a, b) => a.used - b.used).slice(0, cache.size - Math.round(maxCache * 0.75)).forEach(drop);
   }
   return { update, prefetch, get source() { return src; } };
 }

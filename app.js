@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createTiles } from './tiles.js?v=11';
+import { createTiles } from './tiles.js?v=12';
 import { createSpace } from './space.js';
 
 const $ = id => document.getElementById(id);
@@ -112,9 +112,11 @@ const nav = (() => {
   const rot = q => { camera.position.applyQuaternion(q); camera.quaternion.premultiply(q); };
   const keep = (P, x, y) => { const now = hit(x, y); const q = new THREE.Quaternion().setFromUnitVectors(now, P); rot(q); return q; };
   const alt = () => camera.position.length() - 1;
-  // rubber band: past a limit the globe follows the fingers at a quarter of the speed, then springs back
-  const band = L => L < LO ? LO - (LO - L) * 0.25 / (1 + (LO - L) * 0.5) : L > HI ? HI + (L - HI) * 0.25 / (1 + (L - HI) * 0.5) : L;
-  const setLog = L => { rawLog = L; camera.position.setLength(1 + Math.exp(band(L))); };
+  // Closest zoom is a plain stop: springing back there read as "the zoom dropped by itself". Only the far limit
+  // is a rubber band: the globe follows the fingers at a quarter of the speed, then springs back.
+  const band = L => L < LO ? LO : L > HI ? HI + (L - HI) * 0.25 / (1 + (L - HI) * 0.5) : L;
+  const unband = L => { const b = Math.min(L - HI, 0.49); return b > 0 ? HI + b / (0.25 - 0.5 * b) : L; }; // grabbing it mid-stretch must not jump
+  const setLog = L => { rawLog = Math.max(LO, L); camera.position.setLength(1 + Math.exp(band(L))); };
   const setAltHard = a => { rawLog = null; camera.position.setLength(1 + Math.max(MIN_ALT, Math.min(MAX_ALT, a))); };
   const mid = () => { const v = [...pts.values()]; return v.length === 2 ? { x: (v[0].x + v[1].x) / 2, y: (v[0].y + v[1].y) / 2, g: Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y), a: Math.atan2(v[1].y - v[0].y, v[1].x - v[0].x) } : { ...v[0], g: 0, a: 0 }; };
   function regrip() { const m = mid(); anchor = hit(m.x, m.y); lastGap = m.g; lastAng = m.a; }
@@ -136,14 +138,14 @@ const nav = (() => {
     stopAll();
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size > 2) return;
-    rawLog = Math.log(alt());
+    rawLog = unband(Math.max(LO, Math.log(alt())));
     regrip(); lastT = performance.now(); moved = false; dirty = false;
     twoTap = pts.size === 2 ? { t: performance.now() } : null;
     if (pts.size === 1) {
       down = { x: e.clientX, y: e.clientY, t: performance.now() };
       // second touch of a double tap that keeps holding: drag up/down to zoom (one-handed, like Maps)
       if (lastTap && performance.now() - lastTap.t < 350 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
-        clearTimeout(tapTimer); dragZoom = { x: lastTap.x, y: lastTap.y, y0: e.clientY, L0: Math.log(alt()), P: hit(lastTap.x, lastTap.y), used: false };
+        clearTimeout(tapTimer); dragZoom = { x: lastTap.x, y: lastTap.y, y0: e.clientY, L0: rawLog, P: hit(lastTap.x, lastTap.y), used: false };
       } else dragZoom = null;
     } else { down = null; dragZoom = null; }
   });
@@ -190,7 +192,7 @@ const nav = (() => {
     if (performance.now() - lastT > 80) { vel = null; zoomVel = 0; }
     if (vel && vel.w > 25) vel.w = 25;
     if (!wasTwo) zoomVel = 0;
-    if (rawLog != null && (rawLog < LO || rawLog > HI)) { zoomVel = 0; settle(); } else rawLog = null;
+    if (rawLog != null && rawLog > HI) { zoomVel = 0; settle(); } else rawLog = null;
     // taps
     if (down && !moved && performance.now() - down.t < 450 && !wasTwo) {
       const x = e.clientX, y = e.clientY;
@@ -795,6 +797,20 @@ $('copen').onclick = () => { if (!cardSwiped) openViewer(photos.indexOf(current)
 
 // ---------- fly (feature 3: from space down to the place) ----------
 let flight = null;
+// Where the app opens: over the area holding most of the photos, just wide enough to tell its pins apart.
+function homeView() {
+  const vs = photos.filter(p => !p.sample).map(p => p._v || (p._v = ll2v(p.lat, p.lon))); if (!vs.length) return;
+  const near = Math.cos(0.01); // ~60 km
+  let best = null, most = 0;
+  for (const a of vs) { let n = 0; for (const b of vs) if (a.dot(b) > near) n++; if (n > most) { most = n; best = a; } }
+  let group = vs.filter(v => v.dot(best) > near), mid = null;
+  for (let i = 0; i < 2; i++) { // twice: the first pass drops the few stragglers that would widen the view
+    mid = group.reduce((s, v) => s.add(v), new THREE.Vector3()).normalize();
+    group.sort((a, b) => b.dot(mid) - a.dot(mid)); if (!i) group = group.slice(0, Math.ceil(group.length * 0.85));
+  }
+  const spread = mid.distanceTo(group[group.length - 1]), side = Math.tan(camera.fov * D2R / 2) * Math.min(1, camera.aspect);
+  camera.position.copy(mid).multiplyScalar(1 + Math.max(NEAR_ALT * 2, Math.min(0.1, spread * 1.3 / side))); camera.up.set(0, 1, 0); camera.lookAt(0, 0, 0);
+}
 const NEAR_ALT = 0.0003; // ~2 km up: the streets around the photo fill the screen
 function flyTo(p, opt = {}) {
   const from = camera.position.clone(), a0 = Math.max(MIN_ALT, from.length() - 1);
@@ -1267,7 +1283,7 @@ canvas.addEventListener('webglcontextlost', e => {
   resize(); setY(sheetRange()); updateClock();
   photos = await restore(); if (!photos.length) photos = samplePhotos();
   photos.sort((a, b) => a.utc - b.utc);
-  refreshUI();
+  refreshUI(); homeView();
   requestAnimationFrame(frame);
   const [day, night, mt, sp, nm, cl] = await Promise.all([tex(TEX + 'day.jpg'), tex(TEX + 'night.jpg'), tex('tex/moon.jpg'), tex('tex/spec.jpg', false, true), tex('tex/normal.jpg', false), tex(TEX + 'clouds.jpg', false, true)]);
   const U = earthMat.uniforms;
