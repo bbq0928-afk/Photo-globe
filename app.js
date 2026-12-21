@@ -18,10 +18,9 @@ const ICONS = {
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
   pause: '<rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/>',
   sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>',
+  download: '<path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/>',
   plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-  'chevron-left': '<path d="m15 18-6-6 6-6"/>',
-  'chevron-right': '<path d="m9 18 6-6-6-6"/>',
   'trash-2': '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>'
 };
 const icon = n => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n]}</svg>`;
@@ -438,25 +437,59 @@ $('nowBtn').onclick = () => setTime(0, null);
 // ---------- photos ----------
 let photos = []; // {id, lat, lon, utc, off, name, thumb, url?, sample?, country?, a2?}
 const KEY = 'photo-globe-v1';
-const idb = (() => { let p = null; return () => p || (p = new Promise((res, rej) => {
-  const r = indexedDB.open('photo-globe', 1);
-  r.onupgradeneeded = () => r.result.createObjectStore('photos', { keyPath: 'id' });
-  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-})); })();
-async function save() {
+// Larger copies live in their own database, so the photo list's database never needs a version upgrade
+// (an upgrade hangs while an older tab of the app is still open).
+const openDb = (name, make) => { let p = null; return () => p || (p = new Promise((res, rej) => {
+  const r = indexedDB.open(name, 1), t = setTimeout(() => rej(new Error('timeout')), 8000);
+  r.onupgradeneeded = () => make(r.result);
+  r.onsuccess = () => { clearTimeout(t); res(r.result); }; r.onerror = () => { clearTimeout(t); rej(r.error); };
+}).catch(e => { p = null; throw e; })); }; // a failed open is retried next time
+const listDb = openDb('photo-globe', db => db.createObjectStore('photos', { keyPath: 'id' }));
+const bigDb = openDb('photo-globe-big', db => db.createObjectStore('big'));
+const done = tx => new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = tx.onabort = () => rej(tx.error); });
+const ask1 = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+// Writes only what changed: added photos are put, removed ones deleted. Nothing else is touched, so a
+// failed read at start-up can never end in a shorter list being saved over the real one.
+let storeBroken = false;
+async function save({ add = [], remove = [] }) {
   try {
-    const db = await idb(), tx = db.transaction('photos', 'readwrite'), st = tx.objectStore('photos');
-    st.clear();
-    for (const { id, lat, lon, utc, off, name, thumb } of photos.filter(p => !p.sample)) st.put({ id, lat, lon, utc, off, name, thumb });
-    await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
-    try { localStorage.removeItem(KEY); } catch (e) {}
-  } catch (e) { toast('이 브라우저가 저장을 막아서, 다음에 열면 사진을 다시 넣어야 할 수 있어요.', 5000); }
+    const tx = (await listDb()).transaction('photos', 'readwrite'), st = tx.objectStore('photos');
+    for (const { id, lat, lon, utc, off, name, thumb } of add) st.put({ id, lat, lon, utc, off, name, thumb });
+    for (const id of remove) st.delete(id);
+    await done(tx);
+  } catch (e) { return false; }
+  if (add.length) navigator.storage?.persist?.().catch(() => {});
+  if (remove.length) try { const tx = (await bigDb()).transaction('big', 'readwrite'); for (const id of remove) tx.objectStore('big').delete(id); } catch (e) {}
+  return true;
 }
+const SAVE_FAIL = '사진을 폰에 저장하지 못했어요. 저장 공간을 확인해 주세요. 지금은 보이지만 앱을 닫으면 사라져요.';
+async function saveBig(id, blob) { try { const tx = (await bigDb()).transaction('big', 'readwrite'); tx.objectStore('big').put(blob, id); await done(tx); } catch (e) {} } // nice to have
+async function loadBig(id) { try { return await ask1((await bigDb()).transaction('big').objectStore('big').get(id)) || null; } catch (e) { return null; } }
 async function restore() {
+  const fix = p => ({ ...p, id: p.id ?? newId(), utc: p.utc ?? p.date ?? 0, off: p.off ?? Math.round(p.lon / 15) * 60 });
   let out = [];
-  try { const db = await idb(); out = await new Promise((res, rej) => { const r = db.transaction('photos').objectStore('photos').getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); } catch (e) {}
-  if (!out.length) { try { out = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) {} }
-  return out.map(p => ({ ...p, utc: p.utc ?? p.date ?? 0, off: p.off ?? Math.round(p.lon / 15) * 60 }));
+  try { out = await ask1((await listDb()).transaction('photos').objectStore('photos').getAll()); } catch (e) { storeBroken = true; }
+  if (!out.length) { // list from the very first version: move it over, and drop the old copy only once that worked
+    try { out = JSON.parse(localStorage.getItem(KEY) || '[]').map(fix); if (out.length && await save({ add: out })) localStorage.removeItem(KEY); } catch (e) {}
+  }
+  return out.map(fix);
+}
+const newId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+
+// ---------- is this photo already on the globe? ----------
+// Same spot and same second is not enough (bursts, photos without a date), so the pictures are compared too.
+async function gray(src) {
+  const c = document.createElement('canvas'); c.width = c.height = 16; const x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(await loadImg(src), 0, 0, 16, 16); const d = x.getImageData(0, 0, 16, 16).data, g = [];
+  for (let i = 0; i < d.length; i += 4) g.push(d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11); return g;
+}
+async function looksSame(a, b) {
+  if (a === b) return true;
+  try { const [p, q] = await Promise.all([gray(a), gray(b)]); return p.reduce((s, v, i) => s + Math.abs(v - q[i]), 0) / p.length < 6; } catch (e) { return false; }
+}
+async function alreadyHave(list, p, utcs) {
+  for (const q of list) if (Math.abs(q.lat - p.lat) < 2e-4 && Math.abs(q.lon - p.lon) < 2e-4 && utcs.some(u => Math.abs(q.utc - u) <= 1000) && await looksSame(q.thumb, p.thumb)) return true;
+  return false;
 }
 const SAMPLES = [ // name, lat, lon, local time, utc offset (h), colours
   ['서울 남산', 37.5512, 126.9882, '2024-04-06T18:55', 9, '#ff7a59', '#7b2ff7'],
@@ -495,7 +528,7 @@ function exifTime(d, lon, fallback) {
     const [Y, Mo, Da] = d.GPSDateStamp.split(':').map(Number), [h, mi, s] = d.GPSTimeStamp;
     const utc = Date.UTC(Y, Mo - 1, Da, h, mi, Math.floor(s || 0));
     if (off == null) off = local != null ? Math.round((local - utc) / 900000) * 15 : Math.round(lon / 15) * 60;
-    return { utc, off };
+    return { utc, off, alt: local != null ? local - off * 60000 : utc };
   }
   if (off == null) off = Math.round(lon / 15) * 60;
   if (local != null) return { utc: local - off * 60000, off };
@@ -509,66 +542,90 @@ async function makeThumb(file) {
     const S = 240, r = Math.min(1, S / Math.min(img.width, img.height));
     const c = document.createElement('canvas'); c.width = Math.round(img.width * r); c.height = Math.round(img.height * r);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    return { url, thumb: c.toDataURL('image/jpeg', 0.72) };
+    // a 1600 px copy is kept so the photo is still sharp after the app is reopened
+    const big = () => {
+      const rb = Math.min(1, 1600 / Math.max(img.width, img.height)), cb = document.createElement('canvas');
+      cb.width = Math.round(img.width * rb); cb.height = Math.round(img.height * rb); cb.getContext('2d').drawImage(img, 0, 0, cb.width, cb.height);
+      return new Promise(res => cb.toBlob(b => { cb.width = cb.height = 0; res(b); }, 'image/jpeg', 0.82));
+    };
+    return { url, thumb: c.toDataURL('image/jpeg', 0.72), big };
   } catch (e) {
-    try { const tb = await exifr.thumbnailUrl(file); if (tb) return { url: tb, thumb: tb }; } catch (e2) {}
+    try { // stored as data, not as a blob: link, which would be dead after reopening
+      const tb = await exifr.thumbnail(file);
+      if (tb) { const thumb = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(new Blob([tb], { type: 'image/jpeg' })); }); return { url: thumb, thumb }; }
+    } catch (e2) {}
     return { url, thumb: sampleThumb('사진', '#334', '#667') };
   }
 }
 
-$('file').addEventListener('change', async e => {
-  const files = [...e.target.files]; e.target.value = '';
+async function addFiles(all) {
+  const isText = f => /\.(txt|json)$/i.test(f.name) || f.type.startsWith('text/');
+  for (const f of all) if (isText(f)) await importText(f);
+  const files = all.filter(f => !isText(f));
   if (!files.length) return;
   toast(`사진 ${files.length}장에서 위치를 읽는 중…`);
-  const ok = [], miss = [];
-  let idx = 0;
+  const before = photos.filter(p => !p.sample), ok = [];
+  let miss = 0, dup = 0, idx = 0, saved = true;
   for (const f of files) {
     idx++; if (files.length > 3 && idx % 2 === 0) toast(`사진 읽는 중 ${idx}/${files.length}`);
     let d = null;
     try { d = await exifr.parse(f, { tiff: true, exif: true, gps: true, reviveValues: false, pick: ['GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef', 'GPSDateStamp', 'GPSTimeStamp', 'DateTimeOriginal', 'OffsetTimeOriginal', 'OffsetTime'] }); } catch (err) {}
     let lat = NaN, lon = NaN;
     try { const g = await exifr.gps(f); if (g) { lat = g.latitude; lon = g.longitude; } } catch (err) {}
-    if (!isFinite(lat) || !isFinite(lon) || (lat === 0 && lon === 0)) { miss.push(f.name); continue; }
-    const t = exifTime(d || {}, lon, f.lastModified);
-    const { url, thumb } = await makeThumb(f);
-    ok.push({ id: Date.now() + '-' + Math.random().toString(36).slice(2), lat, lon, ...t, name: f.name, thumb, url });
+    if (!isFinite(lat) || !isFinite(lon) || (lat === 0 && lon === 0)) { miss++; continue; }
+    let { utc, off, alt } = exifTime(d || {}, lon, f.lastModified);
+    if (!isFinite(utc)) utc = f.lastModified;
+    const { url, thumb, big } = await makeThumb(f);
+    const p = { id: newId(), lat, lon, utc, off, name: f.name, thumb, url };
+    if (await alreadyHave(before, p, [utc, alt ?? utc])) { dup++; URL.revokeObjectURL(url); continue; }
+    ok.push(p);
+    // saved one by one, so an interrupted import keeps everything read so far
+    if (await save({ add: [p] })) { const b = await big?.(); if (b) await saveBig(p.id, b); } else saved = false;
   }
   if (ok.length) {
     photos = photos.filter(p => !p.sample).concat(ok).sort((a, b) => a.utc - b.utc);
-    tagCountries(); save(); refreshUI();
-    const last = ok.reduce((a, b) => (b.utc > a.utc ? b : a));
-    showCard(last, true);
+    tagCountries(); refreshUI();
+    showCard(ok.reduce((a, b) => (b.utc > a.utc ? b : a)), true);
   }
-  if (!miss.length) toast(`<b>${ok.length}장</b>을 지구에 올렸어요.`, 4000);
+  const say = [ok.length && `<b>${ok.length}장</b>을 지구에 올렸어요.`, dup && `${dup}장은 이미 있어서 건너뛰었어요.`].filter(Boolean).join(' ');
+  if (!saved) toast(SAVE_FAIL, 0);
+  else if (!miss) toast(say, 4000);
   else {
-    toast(`${ok.length ? `<b>${ok.length}장</b>을 올렸고, ` : ''}<b>${miss.length}장</b>은 위치가 빠진 채로 들어왔어요.<br>사진 선택 창 위쪽 <b>옵션</b>에서 <b>위치</b>를 켜고 다시 골라 주세요. 위치 서비스를 끄고 찍었거나 메신저로 받은 사진은 원래 위치가 없어요.`, 0);
+    toast(`${say ? say + '<br>' : ''}<b>${miss}장</b>은 위치가 빠진 채로 들어왔어요. 사진 선택 창 위쪽 <b>옵션</b>에서 <b>위치</b>를 켜고 다시 골라 주세요. 위치 서비스를 끄고 찍었거나 메신저로 받은 사진은 원래 위치가 없어요.`, 0);
     if (!ok.length) setSheet(1);
   }
-});
+}
+let importing = Promise.resolve(); // one import at a time: a second pick waits, so it can see what the first one added
+for (const id of ['file', 'sfile']) $(id).addEventListener('change', e => { const all = [...e.target.files]; e.target.value = ''; importing = importing.then(() => addFiles(all)).catch(() => toast('파일을 읽다가 문제가 생겼어요. 다시 골라 주세요.', 5000)); });
 
 // ---------- import from the Shortcuts app: lines of  lat|lon|ISO date|base64 JPEG ----------
-$('sfile').addEventListener('change', async e => {
-  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
-  toast('단축어 파일을 읽는 중…');
+async function importText(f) {
+  toast('파일을 읽는 중…');
   const text = await f.text();
-  const have = new Set(photos.map(p => `${p.lat.toFixed(5)},${p.lon.toFixed(5)},${p.utc}`));
-  let ok = [], bad = 0;
+  const before = photos.filter(p => !p.sample), lines = new Set(), ok = []; let bad = 0, dup = 0;
   for (const line of text.split(/\r?\n/)) {
     const f = line.split('|').map(x => x.trim());
     if (f.length < 4) { if (line.trim()) bad++; continue; }
     const lat = parseFloat(f[0].replace(',', '.')), lon = parseFloat(f[1].replace(',', '.')), iso = f[2], b64 = f[3].replace(/\s+/g, '');
     if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0) || b64.length < 40 || !/^[A-Za-z0-9+/=]+$/.test(b64)) { bad++; continue; }
     const t = Date.parse(iso), utc = isFinite(t) ? t : 0;
-    const off = Math.round(lon / 15) * 60; // the Shortcuts date carries the phone's zone, not the place's, so estimate local time from longitude
-    const key = `${lat.toFixed(5)},${lon.toFixed(5)},${utc}`; if (have.has(key)) continue; have.add(key);
-    ok.push({ id: 'sc-' + utc + '-' + ok.length, lat, lon, utc, off, name: iso ? '사진첩 ' + iso.slice(0, 10) : '사진첩 사진', thumb: 'data:image/jpeg;base64,' + b64 });
+    // backups carry the real local offset; the Shortcuts date only has the phone's zone, so estimate it from longitude
+    const om = (f[4] || '').match(/^off=(-?\d+)$/), off = om ? +om[1] : Math.round(lon / 15) * 60;
+    const thumb = 'data:image/jpeg;base64,' + b64, key = [lat, lon, utc, b64].join();
+    const p = { id: newId(), lat, lon, utc, off, name: iso ? '사진첩 ' + iso.slice(0, 10) : '사진첩 사진', thumb };
+    if (lines.has(key) || await alreadyHave(before, p, [utc])) { dup++; continue; } lines.add(key);
+    ok.push(p);
   }
-  if (!ok.length) { toast(`가져올 사진을 찾지 못했어요. 단축어의 <b>텍스트</b> 단계가 위도|경도|날짜|Base64 순서인지 확인해 주세요.${bad ? ` 위치 없는 항목 ${bad}개는 건너뛰었어요.` : ''}`, 0); return; }
+  if (!ok.length) {
+    toast(dup ? `이 파일의 사진 ${dup}장은 모두 이미 지구에 있어요.` : `가져올 사진을 찾지 못했어요. 단축어의 <b>텍스트</b> 단계가 위도|경도|날짜|Base64 순서인지 확인해 주세요.${bad ? ` 위치 없는 항목 ${bad}개는 건너뛰었어요.` : ''}`, dup ? 4000 : 0);
+    return;
+  }
   photos = photos.filter(p => !p.sample).concat(ok).sort((a, b) => a.utc - b.utc);
-  tagCountries(); refreshUI(); await save();
-  toast(`사진첩에서 <b>${ok.length}장</b>을 가져왔어요.${bad ? ` 위치 없는 ${bad}장은 건너뛰었어요.` : ''} ▶를 누르면 날짜순으로 여행 경로를 따라가요.`, 8000);
+  tagCountries(); refreshUI();
+  if (!await save({ add: ok })) toast(SAVE_FAIL, 0);
+  else toast(`<b>${ok.length}장</b>을 가져왔어요.${dup ? ` 이미 있는 ${dup}장은 건너뛰었어요.` : ''}${bad ? ` 위치 없는 ${bad}장은 건너뛰었어요.` : ''} ▶를 누르면 날짜순으로 따라가요.`, 7000);
   setSheet(0); showCard(ok[ok.length - 1], true);
-});
+}
 
 // ---------- countries (feature 5) ----------
 let countries = null;
@@ -630,11 +687,13 @@ function paintVisited() {
 function refreshUI() {
   const mine = photos.filter(p => !p.sample);
   const names = [...new Set((mine.length ? mine : photos).map(p => p.country).filter(Boolean))];
-  $('sum').textContent = mine.length ? `내 사진 ${mine.length}장` : `샘플 핀 ${photos.length}개`;
+  $('sum').textContent = storeBroken && !mine.length ? '목록을 읽지 못했어요' : mine.length ? `내 사진 ${mine.length}장` : `샘플 핀 ${photos.length}개`;
   $('sub').textContent = `${mine.length ? '' : '샘플 · '}가본 나라 ${names.length}개국${countries ? '' : ' (계산 중)'}`;
   $('chips').innerHTML = names.length ? names.map(n => `<span class="chip">${esc(n)}</span>`).join('') : '<span class="chip none">아직 없어요</span>';
   $('grid').innerHTML = photos.map((p, i) => `<button data-k="${i}" aria-label="${esc(p.name)}"><img src="${p.thumb}" alt="" loading="lazy" decoding="async"></button>`).join('');
-  $('help').style.display = mine.length >= 3 ? 'none' : '';
+  $('help').style.display = mine.length ? 'none' : '';
+  $('gridH').textContent = mine.length ? '사진' : '샘플';
+  $('backup').hidden = $('clear').hidden = !mine.length; // nothing to back up or erase yet
   pinCache.forEach(t => t.dispose()); pinCache.clear();
 }
 $('grid').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { setSheet(0); showCard(photos[+b.dataset.k], true); } });
@@ -694,6 +753,7 @@ function setSheet(d, v = 0) {
 let current = null;
 function placeCard() {
   const c = $('card'); if (!c.classList.contains('on')) return;
+  c.classList.toggle('away', sheetRange() - sheetY > 60); // sheet pulled up: one thing at a time
   const top = sheet.getBoundingClientRect().top;
   c.style.top = (top - c.offsetHeight - 10) + 'px';
 }
@@ -723,9 +783,15 @@ function showCard(p, fly) {
 }
 function hideCard() { $('card').classList.remove('on'); current = null; }
 const step = d => { if (!current) return; const i = photos.indexOf(current); showCard(photos[(i + d + photos.length) % photos.length], true); };
-$('cprev').onclick = () => step(-1); $('cnext').onclick = () => step(1);
 $('cclose').onclick = () => { hideCard(); stopPlay(); setTime(0, null); };
-$('copen').onclick = () => openViewer(photos.indexOf(current));
+let cardFrom = null, cardSwiped = false;
+$('card').addEventListener('pointerdown', e => { cardFrom = { x: e.clientX, y: e.clientY }; cardSwiped = false; });
+$('card').addEventListener('pointerup', e => {
+  if (!cardFrom) return; const dx = e.clientX - cardFrom.x, dy = e.clientY - cardFrom.y; cardFrom = null;
+  if (Math.abs(dx) > 40 && Math.abs(dx) > 1.5 * Math.abs(dy)) { cardSwiped = true; stopPlay(); step(dx < 0 ? 1 : -1); haptic(); }
+});
+$('card').addEventListener('pointercancel', () => { cardFrom = null; });
+$('copen').onclick = () => { if (!cardSwiped) openViewer(photos.indexOf(current)); };
 
 // ---------- fly (feature 3: from space down to the place) ----------
 let flight = null;
@@ -804,12 +870,29 @@ function stopPlay(finished) {
   if (finished) toast('여행 경로를 끝까지 봤어요. 카드를 닫으면 지금 시각으로 돌아가요.', 4000);
 }
 $('play').onclick = () => { haptic(); playing ? stopPlay() : startPlay(); };
-$('replay').onclick = startPlay;
-$('clear').onclick = () => {
-  if (!photos.some(p => !p.sample)) { toast('지울 내 사진이 없어요. 지금은 샘플 핀만 있어요.', 3000); return; }
-  photos.forEach(p => p.url && URL.revokeObjectURL(p.url));
-  photos = samplePhotos(); tagCountries(); save(); refreshUI(); hideCard(); stopPlay(); pathLine.visible = false; setTime(0, null);
-  toast('내 사진을 모두 지우고 샘플 핀으로 돌아왔어요.', 3000);
+const confirmAsk = (text, action) => new Promise(res => {
+  const d = $('ask'); $('askT').textContent = text; $('askY').textContent = action; d.returnValue = '';
+  d.addEventListener('close', () => res(d.returnValue === 'yes'), { once: true }); d.showModal();
+});
+$('ask').addEventListener('click', e => { if (e.target === $('ask')) $('ask').close(); }); // tap outside = cancel
+$('clear').onclick = async () => {
+  const mine = photos.filter(p => !p.sample); if (!mine.length) return;
+  if (!await confirmAsk(`지구에 올린 사진 ${mine.length}장을 모두 뺄까요? 되돌릴 수 없어요. 사진첩의 원본은 그대로 있어요.`, `${mine.length}장 모두 지우기`)) return;
+  if (!await save({ remove: mine.map(p => p.id) })) { toast('지우지 못했어요. 잠시 뒤 다시 해 주세요.', 4000); return; }
+  mine.forEach(p => p.url && URL.revokeObjectURL(p.url));
+  photos = samplePhotos(); tagCountries(); refreshUI(); hideCard(); stopPlay(); pathLine.visible = false; setTime(0, null);
+  toast('내 사진을 모두 뺐어요.', 3000);
+};
+$('backup').onclick = async () => {
+  const own = photos.filter(p => !p.sample), mine = own.filter(p => /^data:image\/[a-z]+;base64,/.test(p.thumb));
+  if (!mine.length) return;
+  // same line format as the Shortcuts file, so one importer reads both
+  const text = mine.map(p => `${p.lat}|${p.lon}|${new Date(p.utc || 0).toISOString()}|${p.thumb.split(',')[1]}|off=${p.off}`).join('\n') + '\n';
+  const d = new Date(), name = `photo-globe-백업-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.txt`;
+  const file = new File([text], name, { type: 'text/plain' });
+  try { if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }); return; } } catch (e) { if (e.name === 'AbortError') return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 };
 
 // ---------- viewer: swipe between, pull down to close, pinch / double-tap to zoom (Photos style) ----------
@@ -824,7 +907,13 @@ function renderStrip() {
   strip.innerHTML = [-1, 0, 1].map(d => { const p = photos[(vi + d + photos.length) % photos.length]; return `<figure><img src="${p.url || p.thumb}" alt=""></figure>`; }).join('');
   zs = 1; zx = zy = 0; setVX(0);
   const p = photos[vi], l = photoLine(p);
-  $('vtitle').textContent = l.title; $('vsub').textContent = `${l.sub}${p.url ? '' : ' · 저장된 작은 사진'}`;
+  $('vtitle').textContent = l.title; $('vsub').textContent = l.sub;
+  $('vdel').hidden = !!p.sample;
+  [-1, 0, 1].forEach(async (d, j) => { // swap in the stored 1600 px copy when the original is gone
+    const q = photos[(vi + d + photos.length) % photos.length]; if (q.url || q.sample) return;
+    const b = await loadBig(q.id); if (!b) return; q.url = URL.createObjectURL(b);
+    const img = strip.children[j]?.querySelector('img'); if (img && photos[(vi + d + photos.length) % photos.length] === q) img.src = q.url;
+  });
 }
 const setVX = (x, y = 0, s = 1) => { vx = x; strip.style.transform = `translate(${x - innerWidth}px,${y}px) scale(${s})`; };
 function openViewer(i) {
@@ -876,6 +965,17 @@ function closeViewer() { spring(1, 0, v => { $('viewer').style.opacity = v; if (
   v.addEventListener('pointerup', end); v.addEventListener('pointercancel', end);
 }
 $('vclose').onclick = closeViewer;
+$('vdel').onclick = async () => {
+  const p = photos[vi]; if (!p || p.sample) return;
+  if (!await confirmAsk('이 사진을 지구에서 뺄까요? 사진첩의 원본은 그대로 있어요.', '이 사진 빼기')) return;
+  if (!await save({ remove: [p.id] })) { $('vsub').textContent = '지우지 못했어요. 잠시 뒤 다시 해 주세요.'; return; }
+  if (p.url) URL.revokeObjectURL(p.url);
+  stopPlay(); pathLine.visible = false; if (current === p || photoTime === p) { hideCard(); setTime(0, null); }
+  photos = photos.filter(q => q !== p);
+  const left = photos.length; if (!left) photos = samplePhotos();
+  tagCountries(); refreshUI();
+  if (left) { vi = Math.min(vi, left - 1); renderStrip(); } else closeViewer();
+};
 $('vgo').onclick = () => { closeViewer(); showCard(photos[vi], true); };
 addEventListener('keydown', e => {
   if (!$('viewer').classList.contains('on')) return;
@@ -1169,7 +1269,8 @@ canvas.addEventListener('webglcontextlost', e => {
   bindSpaceUI();
   if (mt) { moon.material.map = mt; moon.material.color.set(0xffffff); moon.material.needsUpdate = true; }
   $('load').style.opacity = 0;
-  if (SAFE) toast('지난번에 화면이 갑자기 닫혀서 <b>가벼운 모드</b>로 열었어요. 더보기 맨 아래에서 고화질로 되돌릴 수 있어요.', 7000);
-  else if (!photos.some(p => !p.sample)) toast('지금 보이는 핀 6개는 <b>샘플</b>이에요. 핀을 누르면 그 사진을 찍은 순간의 햇빛으로 지구가 바뀌어요. 아래 <b>+</b>로 내 사진을 올려 보세요.', 9000);
+  if (storeBroken) toast('저장된 사진 목록을 읽지 못해 샘플을 보여 주고 있어요. 목록은 지워지지 않았으니 <b>새로고침</b>해 보세요.', 60000);
+  else if (SAFE) toast('지난번에 화면이 갑자기 닫혀서 <b>가벼운 모드</b>로 열었어요. <b>설정과 백업</b>에서 고화질로 되돌릴 수 있어요.', 7000);
+  else if (!photos.some(p => !p.sample)) toast('지금 보이는 핀은 <b>샘플</b>이에요. 핀을 누르면 그 사진을 찍은 순간의 햇빛으로 지구가 바뀌어요. 아래 <b>+</b>로 내 사진을 올려 보세요.', 9000);
   loadCountries();
 })();
