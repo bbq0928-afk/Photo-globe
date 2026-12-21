@@ -3,8 +3,10 @@
 import * as THREE from 'three';
 
 const D2R = Math.PI / 180;
+// blankTile=false: where Esri has no imagery that close, answer 404 instead of a grey "Map data not yet
+// available" picture, so the sharpest level that does exist can be shown.
 const SOURCES = [
-  { url: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`, max: 19 },
+  { url: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}?blankTile=false`, max: 19 },
   { url: (z, x, y) => `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/${z}/${y}/${x}.jpg`, max: 15 }
 ];
 
@@ -13,7 +15,7 @@ const tileLat = (y, z) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / 2 ** z))) /
 const lon2x = (lon, z) => (lon + 180) / 360 * 2 ** z;
 const lat2y = (lat, z) => { const r = Math.max(-85.05, Math.min(85.05, lat)) * D2R; return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 2 ** z; };
 
-export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 }) {
+export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160, tilePx = 256 }) {
   const group = new THREE.Group(); scene.add(group);
   const cache = new Map(); // key -> {mesh, tex, state, used}
   const texLoader = new THREE.TextureLoader(); texLoader.setCrossOrigin('anonymous');
@@ -25,7 +27,8 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
     uniforms: { map: { value: tex }, night: uniforms.night, sun: uniforms.sun, fade: { value: 0 }, zl: zoomU },
     transparent: true, depthTest: false, depthWrite: false,
     vertexShader: `attribute vec2 uv1; varying vec2 vUv; varying vec2 vG; varying vec3 vN; varying vec3 vW;
-      void main(){ vUv = uv; vG = uv1; vN = normalize(position); vec4 w = modelMatrix * vec4(position, 1.); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+      void main(){ vUv = uv; vG = uv1; vW = (modelMatrix * vec4(position, 1.)).xyz; vN = normalize(vW);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); } // position is relative to the tile's centre, see patch()`,
     fragmentShader: `uniform sampler2D map, night; uniform vec3 sun; uniform float fade, zl;
       varying vec2 vUv; varying vec2 vG; varying vec3 vN; varying vec3 vW;
       void main(){
@@ -49,7 +52,9 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
       }`
   });
 
-  function patch(z, x, y) {
+  // Vertices are stored relative to the tile's centre. Absolute coordinates on a unit globe only resolve about
+  // 0.4 m in 32-bit floats, which bends and shakes the picture when the camera is a few hundred metres up.
+  function patch(z, x, y, O) {
     const S = z < 5 ? 32 : z < 9 ? 16 : 8, pos = [], uv = [], uv1 = [], idx = [];
     const n = 2 ** z, my0 = y, my1 = y + 1;
     for (let j = 0; j <= S; j++) {
@@ -57,7 +62,7 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
       for (let i = 0; i <= S; i++) {
         const lon = tileLon(x + i / S, z);
         const cl = Math.cos(lat * D2R);
-        pos.push(cl * Math.cos(lon * D2R), Math.sin(lat * D2R), -cl * Math.sin(lon * D2R));
+        pos.push(cl * Math.cos(lon * D2R) - O.x, Math.sin(lat * D2R) - O.y, -cl * Math.sin(lon * D2R) - O.z);
         uv.push(i / S, 1 - j / S);
         uv1.push((lon + 180) / 360, (lat + 90) / 180);
       }
@@ -74,19 +79,21 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
     return g;
   }
 
+  const dirOf = (z, x, y) => { const la = tileLat(y + 0.5, z) * D2R, lo = tileLon(x + 0.5, z) * D2R; return new THREE.Vector3(Math.cos(la) * Math.cos(lo), Math.sin(la), -Math.cos(la) * Math.sin(lo)); };
   function want(z, x, y) {
-    const k = `${z}/${x}/${y}`;
+    const k = `${z}/${x}/${y}`, now = performance.now();
     let t = cache.get(k);
-    if (t) { t.used = performance.now(); return t; }
-    t = { k, z, used: performance.now(), state: 'loading', mesh: null };
+    if (t && t.state === 'error' && now - t.used0 > 20000) { cache.delete(k); t = null; } // maybe it was only the network
+    if (t) { t.used = now; return t; }
+    t = { k, z, x, y, used: now, used0: now, state: 'loading', mesh: null };
     cache.set(k, t);
-    const s = SOURCES[src];
-    texLoader.load(s.url(z, x, y), tex => {
+    texLoader.load(SOURCES[src].url(z, x, y), tex => {
       oks++;
       tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = aniso; tex.generateMipmaps = true;
-      if (!cache.has(k)) { tex.dispose(); return; }
-      t.mesh = new THREE.Mesh(patch(z, x, y), mat(tex));
-      t.mesh.renderOrder = z; t.born = performance.now();
+      if (cache.get(k) !== t) { tex.dispose(); return; }
+      const O = dirOf(z, x, y);
+      t.mesh = new THREE.Mesh(patch(z, x, y, O), mat(tex)); t.mesh.position.copy(O);
+      t.mesh.renderOrder = z; t.mesh.visible = false;
       group.add(t.mesh); t.state = 'ready';
     }, undefined, () => {
       t.state = 'error'; fails++;
@@ -94,51 +101,76 @@ export function createTiles({ scene, camera, renderer, uniforms, maxCache = 160 
     });
     return t;
   }
+  // a tile, or the closest coarser one that exists
+  function best(z, x, y) { let t = want(z, x, y); while (t.state === 'error' && z > 2) { z--; x >>= 1; y >>= 1; t = want(z, x, y); } return t; }
   function drop(t) { if (t.mesh) { group.remove(t.mesh); t.mesh.geometry.dispose(); t.mesh.material.uniforms.map.value.dispose(); t.mesh.material.dispose(); } cache.delete(t.k); }
   function clear() { [...cache.values()].forEach(drop); }
 
-  let last = 0, active = new Set(), level = 0;
+  let last = 0, active = new Set(), level = 0, prevLog = null, pinned = new Set(), pinnedAt = 0;
   const tmp = new THREE.Vector3();
-  function update(now, H) {
+  const zoomFor = (lat, upp, px) => Math.log2(2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / (px * upp));
+  const uppFor = (alt, H) => 2 * alt * Math.tan(camera.fov * D2R / 2) / H; // earth radii per css px straight below
+  // Tiles of one level that touch the screen, nearest first. sees(dir, margin) decides whether one is in view.
+  function around(z, lat, lon, upp, W, H, sees) {
+    const n = 2 ** z, size = 2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / n / upp; // css px per tile
+    const fx = lon2x(lon, z), fy = lat2y(lat, z), r = Math.min(8, Math.ceil(Math.hypot(W, H) / 2 / size * 1.3) + 1), out = [];
+    for (let y = Math.floor(fy) - r; y <= fy + r; y++) for (let x = Math.floor(fx) - r; x <= fx + r; x++) {
+      if (y < 0 || y >= n || (n < 2 * r + 1 && (x < 0 || x >= n))) continue;
+      const xx = (x % n + n) % n;
+      if (sees(dirOf(z, xx, y), size, z)) out.push([z, xx, y, Math.hypot(x + 0.5 - fx, y + 0.5 - fy)]);
+    }
+    return out.sort((a, b) => a[3] - b[3]);
+  }
+  const levels = z => [...new Set([Math.max(2, z - 5), Math.max(2, z - 2), z])]; // coarse first: something is always there to look at
+  const clampZ = z => Math.max(2, Math.min(SOURCES[src].max, Math.ceil(z)));
+  // Load where the camera is about to land, so it is already sharp on arrival.
+  function prefetch(lat, lon, alt, W, H) {
+    if (alt > 1.2) return;
+    const upp = uppFor(alt, H), z = clampZ(zoomFor(lat, upp, tilePx)); pinned = new Set(); pinnedAt = performance.now();
+    const w = Math.cos(lat * D2R);
+    for (const lz of levels(z)) for (const [a, x, y] of around(lz, lat, lon, upp, W, H, (d, size) => {
+      const dx = (Math.atan2(-d.z, d.x) - lon * D2R) * w / upp, dy = (Math.asin(d.y) - lat * D2R) / upp;
+      return Math.abs(dx) < W / 2 + size * 0.6 && Math.abs(dy) < H / 2 + size * 0.6;
+    })) pinned.add(want(a, x, y).k);
+  }
+  function update(now, W, H) {
     const dist = camera.position.length(), alt = dist - 1;
-    // fade tiles in once loaded
+    let pending = false;
+    for (const k of active) if (cache.get(k)?.state === 'loading') { pending = true; break; }
     for (const t of cache.values()) if (t.mesh) {
-      const on = active.has(t.k);
-      const f = t.mesh.material.uniforms.fade;
-      f.value = on ? Math.min(1, f.value + 0.08) : Math.max(0, f.value - 0.05);
+      const on = active.has(t.k), f = t.mesh.material.uniforms.fade;
+      if (on) t.left = 0; else if (!t.left) t.left = now;
+      // the old picture stays until the new one has arrived, so zooming never flashes empty ground
+      const keep = on || (pending && now - t.left < 3000);
+      f.value = keep ? Math.min(1, f.value + 0.08) : Math.max(0, f.value - 0.05);
       t.mesh.visible = f.value > 0.01;
     }
-    if (now - last < 150) return level; last = now;
+    if (now - last < 150) return level;
+    const L = Math.log(alt), rush = prevLog != null && Math.abs(L - prevLog) / Math.max(1, now - last) > 0.0018; // racing through zoom levels
+    prevLog = L; last = now;
     if (alt > 1.2) { active = new Set(); level = 0; prune(now); return 0; }
     const dir = tmp.copy(camera.position).normalize();
-    const lat = Math.asin(dir.y) / D2R, lon = Math.atan2(-dir.z, dir.x) / D2R;
-    const upp = 2 * alt * Math.tan(camera.fov * D2R / 2) / H; // earth radii per css px at nadir
-    const max = SOURCES[src].max;
-    let z = Math.floor(Math.log2(2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / (320 * upp)));
-    zoomU.value = Math.log2(2 * Math.PI * Math.max(0.2, Math.cos(lat * D2R)) / (320 * upp));
-    z = Math.max(2, Math.min(max, z)); level = z;
-    const set = new Set();
-    // the chosen level around the view centre, plus coarser parents so nothing is ever blank
-    const reach = Math.min(Math.PI / 2, Math.acos(1 / dist) + 0.05); // horizon angle
-    for (const [lz, rad] of [[z, 3], [Math.max(2, z - 2), 2], [Math.max(2, z - 4), 2]]) {
-      const n = 2 ** lz, cx = Math.floor(lon2x(lon, lz)), cy = Math.floor(lat2y(lat, lz));
-      const r = Math.min(rad, n);
-      for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
-        const yy = cy + dy; if (yy < 0 || yy >= n) continue;
-        const xx = ((cx + dx) % n + n) % n;
-        const cLat = tileLat(yy + 0.5, lz), cLon = tileLon(xx + 0.5, lz);
-        const v = new THREE.Vector3(Math.cos(cLat * D2R) * Math.cos(cLon * D2R), Math.sin(cLat * D2R), -Math.cos(cLat * D2R) * Math.sin(cLon * D2R));
-        if (v.angleTo(dir) > reach + 2 * Math.PI / n) continue;
-        set.add(want(lz, xx, yy).k);
-      }
+    const lat = Math.asin(dir.y) / D2R, lon = Math.atan2(-dir.z, dir.x) / D2R, upp = uppFor(alt, H);
+    zoomU.value = zoomFor(lat, upp, 320);
+    const z = clampZ(zoomFor(lat, upp, tilePx)); level = z;
+    const reach = Math.min(Math.PI / 2, Math.acos(1 / dist) + 0.05), v = new THREE.Vector3(), set = new Set();
+    const sees = (d, size, lz) => {
+      if (d.angleTo(dir) > reach + 2 * Math.PI / 2 ** lz) return false;
+      v.copy(d).project(camera); const m = size * 0.75;
+      return Math.abs(v.x) * W / 2 < W / 2 + m && Math.abs(v.y) * H / 2 < H / 2 + m;
+    };
+    for (const lz of levels(z)) for (const [a, x, y] of around(lz, lat, lon, upp, W, H, sees)) {
+      if (rush && lz > Math.max(2, z - 5) && !cache.has(`${a}/${x}/${y}`)) continue; // passing through: do not download every level
+      set.add(best(a, x, y).k);
     }
     active = set;
     prune(now);
     return z;
   }
   function prune(now) {
+    if (now - pinnedAt > 8000) pinned.clear();
     if (cache.size < maxCache) return;
-    [...cache.values()].filter(t => !active.has(t.k)).sort((a, b) => a.used - b.used).slice(0, cache.size - Math.round(maxCache * 0.75)).forEach(drop);
+    [...cache.values()].filter(t => !active.has(t.k) && !pinned.has(t.k) && !(t.mesh?.visible)).sort((a, b) => a.used - b.used).slice(0, cache.size - Math.round(maxCache * 0.75)).forEach(drop);
   }
-  return { update, get source() { return src; } };
+  return { update, prefetch, get source() { return src; } };
 }

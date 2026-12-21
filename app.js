@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createTiles } from './tiles.js';
+import { createTiles } from './tiles.js?v=11';
 import { createSpace } from './space.js';
 
 const $ = id => document.getElementById(id);
@@ -383,7 +383,7 @@ const planets = Object.keys(EL).filter(k => k !== 'E').map(k => ({ k, s: spr(glo
 const moonLbl = mkLabel('달'), sunLbl = mkLabel('태양');
 
 if (new URLSearchParams(location.search).has('debug')) Object.assign(window, { __cam: camera, __sun: sunDir, __scene: scene, __earth: earthMat, __nav: nav, __pins: () => clusters.map(c => [Math.round(c.hx), Math.round(c.hy), c.items.length]) });
-const tiles = createTiles({ scene, camera, renderer, maxCache: SAFE ? 40 : MOBILE ? 80 : 160, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
+const tiles = createTiles({ scene, camera, renderer, maxCache: SAFE ? 60 : MOBILE ? 140 : 220, tilePx: SAFE ? 400 : 256, uniforms: { night: earthMat.uniforms.night, sun: earthMat.uniforms.sun } });
 
 // ---------- time ----------
 let offsetMs = 0, timeAnim = null, photoTime = null; // photoTime: the photo whose moment is shown
@@ -624,7 +624,7 @@ async function importText(f) {
   tagCountries(); refreshUI();
   if (!await save({ add: ok })) toast(SAVE_FAIL, 0);
   else toast(`<b>${ok.length}장</b>을 가져왔어요.${dup ? ` 이미 있는 ${dup}장은 건너뛰었어요.` : ''}${bad ? ` 위치 없는 ${bad}장은 건너뛰었어요.` : ''} ▶를 누르면 날짜순으로 따라가요.`, 7000);
-  setSheet(0); showCard(ok[ok.length - 1], true);
+  setSheet(0); showCard(ok.reduce((a, b) => (b.utc > a.utc ? b : a)), true);
 }
 
 // ---------- countries (feature 5) ----------
@@ -795,24 +795,29 @@ $('copen').onclick = () => { if (!cardSwiped) openViewer(photos.indexOf(current)
 
 // ---------- fly (feature 3: from space down to the place) ----------
 let flight = null;
+const NEAR_ALT = 0.0003; // ~2 km up: the streets around the photo fill the screen
 function flyTo(p, opt = {}) {
-  const from = camera.position.clone(), r0 = from.length();
-  const toDir = ll2v(p.lat, p.lon).normalize(), fromDir = from.clone().normalize();
-  const ang = fromDir.angleTo(toDir);
-  const r1 = opt.dist ?? 1.32;
-  const lift = opt.lift === 0 ? 0 : Math.max(Math.max(0, 2.6 - r0), Math.min(3.4, ang * 1.4)) * (opt.lift ?? 1);
+  const from = camera.position.clone(), a0 = Math.max(MIN_ALT, from.length() - 1);
+  const toDir = ll2v(p.lat, p.lon).normalize(), fromDir = from.clone().normalize(), ang = fromDir.angleTo(toDir);
+  const a1 = opt.alt ?? Math.min(NEAR_ALT, a0); // already closer than that? stay as close as the user chose
+  const peak = Math.max(a0, a1, Math.min(2.6, ang * 1.4)); // rise only as far as the trip needs
+  const l0 = Math.log(a0), l1 = Math.log(a1), lp = Math.log(peak), up = lp - l0, down = lp - l1;
+  // turn while high up: skim neither the take-off nor the landing sideways
+  const w0 = 0.25 * Math.min(1, up / 3), w1 = 1 - 0.42 * Math.min(1, down / 3);
   const q = new THREE.Quaternion().setFromUnitVectors(fromDir, toDir);
-  flight = { fromDir, q, r0, r1, lift, t: 0, dur: opt.dur ?? (2.0 + Math.min(1.4, ang * 0.7)), done: opt.done };
+  flight = { fromDir, q, l0, l1, bump: lp - Math.max(l0, l1), roll: nav.heading(), w0, w1, t: 0, dur: opt.dur ?? (0.9 + 0.2 * (up + down) + Math.min(1, ang * 0.5)), done: opt.done };
+  tiles.prefetch(p.lat, p.lon, a1, innerWidth, innerHeight);
   controls.enabled = false;
 }
+const ease3 = t => t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2;
 function flyFrame(dt) {
   if (!flight) return;
   const f = flight; f.t = Math.min(1, f.t + dt / f.dur);
-  const k = f.t < 0.5 ? 4 * f.t ** 3 : 1 - (-2 * f.t + 2) ** 3 / 2;
-  const qq = new THREE.Quaternion().slerp(f.q, k);
-  const r = THREE.MathUtils.lerp(f.r0, f.r1, k) + Math.sin(Math.PI * f.t) * f.lift;
-  camera.position.copy(f.fromDir).applyQuaternion(qq).multiplyScalar(r);
-  camera.lookAt(0, 0, 0);
+  const k = ease3(f.t), turn = ease3(Math.max(0, Math.min(1, (f.t - f.w0) / (f.w1 - f.w0))));
+  const qq = new THREE.Quaternion().slerp(f.q, turn);
+  const alt = Math.exp(f.l0 + (f.l1 - f.l0) * k + f.bump * Math.sin(Math.PI * f.t)); // even zoom speed at every height
+  camera.position.copy(f.fromDir).applyQuaternion(qq).multiplyScalar(1 + alt);
+  camera.lookAt(0, 0, 0); if (f.t < 1) camera.rotateZ(f.roll * (1 - k)); // ease back to north-up instead of snapping
   if (f.t >= 1) { flight = null; controls.enabled = true; controls.update(); f.done?.(); }
 }
 
@@ -860,7 +865,7 @@ function playStep() {
   const p = playList[playIdx]; if (!p) { stopPlay(true); return; }
   showCard(p, false);
   const from = pathIdx[Math.max(0, playIdx - 1)] || 0, to = pathIdx[playIdx] || 0;
-  flyTo(p, { dist: 1.75, lift: 0.8, done: () => spring(from, to, v => pathLine.setDraw(Math.round(v)), { type: 'tween', duration: 0.8 }) });
+  flyTo(p, { alt: 0.75, done: () => spring(from, to, v => pathLine.setDraw(Math.round(v)), { type: 'tween', duration: 0.8 }) });
   playTimer = 0;
 }
 function stopPlay(finished) {
@@ -1167,8 +1172,10 @@ nav.onPinTap = (x, y) => {
   const hit = clusters.slice().reverse().find(c => Math.hypot(c.hx - x, c.hy - y) < c.hr + 8 || Math.hypot(c.x - x, c.y - y) < 14);
   if (!hit) return false;
   haptic(); pinPop = { p: hit.rep, t: performance.now() };
-  const spread = Math.max(...hit.items.map(p => ll2v(p.lat, p.lon).angleTo(ll2v(hit.rep.lat, hit.rep.lon))));
-  if (hit.items.length > 1 && spread > 0.0005 && camera.position.length() > 1 + MIN_ALT * 4) nav.zoomAt(hit.x, hit.y, 0.35, 0.55); // open the group like Photos
+  // a group: go straight to where its photos come apart, instead of a bit closer per tap
+  const mid = hit.items.reduce((v, p) => v.add(p._v || ll2v(p.lat, p.lon)), new THREE.Vector3()).normalize();
+  const fit = Math.max(...hit.items.map(p => mid.angleTo(p._v || ll2v(p.lat, p.lon)))) * 5;
+  if (hit.items.length > 1 && fit > MIN_ALT * 4 && camera.position.length() - 1 > fit * 1.3) flyTo({ lat: Math.asin(mid.y) * R2D, lon: Math.atan2(-mid.z, mid.x) * R2D }, { alt: Math.min(fit, 0.9) });
   else showCard(hit.items.includes(current) ? current : hit.rep, true);
   return true;
 };
@@ -1223,8 +1230,9 @@ function frame(now) {
   const dist = camera.position.length();
   const alt = dist - 1;
   camera.near = Math.max(alt * 0.25, 2e-6); camera.far = 1200; camera.updateProjectionMatrix();
-  cloudMat.uniforms.cfade.value = THREE.MathUtils.smoothstep(alt, 0.08, 0.5);
-  const lvl = tiles.update(now, innerHeight);
+  cloudMat.uniforms.cfade.value = THREE.MathUtils.smoothstep(alt, 0.08, 0.5); cloudMesh.visible = alt > 0.08;
+  { const k = THREE.MathUtils.smoothstep(alt, 0.05, 0.3); pathMat.opacity = k; pathGlowMat.opacity = 0.28 * k; } // up close the route line would be a wall across the view
+  const lvl = tiles.update(now, innerWidth, innerHeight);
   $('attr').style.display = lvl ? '' : 'none';
   nav.frame(dt);
   { const h = nav.heading(), cp = $('compass'); const on = Math.abs(h) > 0.05 && camera.position.length() < 6; if (cp.classList.contains('on') !== on) cp.classList.toggle('on', on); if (on) cp.firstElementChild.style.transform = `rotate(${h}rad)`; }
